@@ -1,0 +1,31 @@
+[package]
+name = "node-package-rss-utils"
+version = "0.1.0"
+edition = "2021"
+authors = ["Felix Schultz", "Rheosoph GmbH"]
+description = "Flow-Like WASM nodes for RSS and Atom feed utility workflows"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Rheosoph/node-package-rss-utils"
+readme = "README.md"
+keywords = ["rss", "atom", "feeds", "flow-like", "wasm"]
+categories = ["wasm", "web-programming"]
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std", "serde"] }
+feed-rs = "2.3.1"
+flow-like-wasm-sdk = "0.3.7"
+httpdate = "1.0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

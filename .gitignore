@@ -1,0 +1,40 @@
+# Rust build output
+/target/
+
+# Generated Flow-Like package artifact
+/node.wasm
+/*.wasm
+!/tests/**/*.wasm
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.local
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Editor and IDE state
+.idea/
+.vscode/
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# Local AI/tooling instructions that should not ship with the package
+.github/instructions/codacy.instructions.md
+
+# Coverage/profiling output
+/coverage/
+/tarpaulin-report.html
+*.profraw
+*.profdata

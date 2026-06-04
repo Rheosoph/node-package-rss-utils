@@ -1,0 +1,86 @@
+description = "Flow-Like RSS and Atom utilities for discovering feeds, preparing fetches, filtering items, and formatting feed content."
+id = "com.rheosoph.node-package-rss-utils"
+keywords = [
+    "rss",
+    "atom",
+    "feed",
+    "syndication",
+    "web",
+]
+license = "MIT OR Apache-2.0"
+manifest_version = 1
+name = "RSS Utils"
+repository = "https://github.com/Rheosoph/node-package-rss-utils"
+version = "0.1.0"
+
+[[authors]]
+name = "Felix Schultz"
+
+[[authors]]
+name = "Rheosoph GmbH"
+
+[[nodes]]
+category = "RSS/Utilities"
+description = "Normalizes a user-supplied RSS or Atom feed URL before fetching."
+id = "normalize_feed_url"
+name = "Normalize Feed URL"
+
+[[nodes]]
+category = "RSS/Fetch"
+description = "Builds a reusable HTTP request descriptor for RSS and Atom feed fetches."
+id = "build_feed_request"
+name = "Build Feed Request"
+
+[[nodes]]
+category = "RSS/Parsing"
+description = "Parses RSS, Atom, RDF, and JSON Feed content into normalized feed metadata and items."
+id = "parse_feed"
+name = "Parse Feed"
+
+[[nodes]]
+category = "RSS/Discovery"
+description = "Finds RSS, Atom, and JSON Feed alternate links in an HTML document."
+id = "extract_feed_links"
+name = "Extract Feed Links"
+
+[[nodes]]
+category = "RSS/Items"
+description = "Keeps feed items whose text fields contain a query."
+id = "search_feed_items"
+name = "Search Feed Items"
+
+[[nodes]]
+category = "RSS/Items"
+description = "Keeps feed items with a matching category term."
+id = "filter_feed_items_by_category"
+name = "Filter Feed Items by Category"
+
+[[nodes]]
+category = "RSS/Items"
+description = "Keeps feed items inside an inclusive release-date window."
+id = "filter_feed_items_by_date"
+name = "Filter Feed Items by Date"
+
+[[nodes]]
+category = "RSS/Items"
+description = "Removes repeated feed items by id, link, or title plus date."
+id = "dedupe_feed_items"
+name = "Dedupe Feed Items"
+
+[[nodes]]
+category = "RSS/Items"
+description = "Keeps the first N feed items."
+id = "limit_feed_items"
+name = "Limit Feed Items"
+
+[[nodes]]
+category = "RSS/Formatting"
+description = "Formats one normalized feed item as Markdown."
+id = "feed_item_to_markdown"
+name = "Feed Item to Markdown"
+
+# Resource limits for the package sandbox (memory & timeout).
+# Permissions are declared per-node in Rust code via `node.add_permission(NodePermission::*)`.
+[permissions]
+memory = "standard"
+timeout = "standard"
