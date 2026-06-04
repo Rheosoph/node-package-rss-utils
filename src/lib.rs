@@ -21,7 +21,9 @@ wasm_main!();
 mod tests {
     use super::*;
     use crate::dates::{format_datetime, input_date_value_to_string, parse_date_range};
-    use crate::discovery::{extract_feed_links, normalize_feed_url, resolve_url};
+    use crate::discovery::{
+        extract_feed_links, is_fetchable_http_url, normalize_feed_url, resolve_url,
+    };
     use crate::filtering::{
         dedupe_feed_items, filter_feed_items_by_category, filter_feed_items_by_date,
         limit_feed_items, search_feed_items, FeedItemDateFilter,
@@ -45,6 +47,19 @@ mod tests {
         assert_eq!(
             normalize_feed_url(" example.com/feed.xml#top ", true, true),
             "https://example.com/feed.xml"
+        );
+    }
+
+    #[test]
+    fn normalize_feed_url_keeps_unresolved_root_relative_urls_relative() {
+        assert_eq!(normalize_feed_url("/feed.xml#top", true, true), "/feed.xml");
+    }
+
+    #[test]
+    fn normalize_feed_url_handles_localhost_with_port() {
+        assert_eq!(
+            normalize_feed_url("localhost:3000/feed.xml", true, true),
+            "https://localhost:3000/feed.xml"
         );
     }
 
@@ -129,6 +144,32 @@ mod tests {
     }
 
     #[test]
+    fn parse_feed_uses_source_url_as_base_uri_for_relative_feed_urls() {
+        let feed = parse_feed_document(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Podcast</title>
+                <link>https://example.com/podcast</link>
+                <description>Podcast feed</description>
+                <item>
+                  <title>Episode 1</title>
+                  <link>https://example.com/podcast/episode-1</link>
+                  <guid>episode-1</guid>
+                  <pubDate>Thu, 04 Jun 2026 12:34:56 GMT</pubDate>
+                  <enclosure url="/media/episode-1.mp3" length="123" type="audio/mpeg" />
+                </item>
+              </channel>
+            </rss>"#,
+            "https://example.com/podcast/feed.xml",
+        )
+        .unwrap();
+
+        assert_eq!(feed.items.len(), 1);
+        assert_eq!(feed.items[0].title, "Episode 1");
+    }
+
+    #[test]
     fn parse_feed_node_definition() {
         let node = ParseFeedNode.get_node();
         assert_eq!(node.name, "parse_feed");
@@ -167,11 +208,47 @@ mod tests {
     }
 
     #[test]
+    fn extract_feed_links_skips_unresolved_relative_links_without_base_url() {
+        let html = r#"
+            <link rel="alternate" type="application/rss+xml" href="/feed.xml">
+            <link rel="alternate" type="application/atom+xml" href="atom.xml">
+        "#;
+
+        assert!(extract_feed_links(html, "").is_empty());
+    }
+
+    #[test]
+    fn extract_feed_links_resolves_relative_links_with_bare_base_url() {
+        let html = r#"
+            <link rel="alternate" type="application/rss+xml" href="/feed.xml">
+            <link rel="alternate" type="application/atom+xml" href="atom.xml">
+        "#;
+
+        let links = extract_feed_links(html, "example.com/blog/post");
+        assert_eq!(
+            links,
+            vec![
+                "https://example.com/feed.xml",
+                "https://example.com/blog/atom.xml"
+            ]
+        );
+    }
+
+    #[test]
     fn resolve_url_handles_bare_origin_base_url() {
         assert_eq!(
             resolve_url("https://example.com", "feed.xml"),
             "https://example.com/feed.xml"
         );
+    }
+
+    #[test]
+    fn fetchable_http_url_requires_http_scheme_and_host() {
+        assert!(is_fetchable_http_url("https://example.com/feed.xml"));
+        assert!(is_fetchable_http_url("http://localhost:3000/feed.xml"));
+        assert!(!is_fetchable_http_url("/feed.xml"));
+        assert!(!is_fetchable_http_url("feed.xml"));
+        assert!(!is_fetchable_http_url("mailto:feed@example.com"));
     }
 
     #[test]

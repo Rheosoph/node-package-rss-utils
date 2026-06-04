@@ -5,6 +5,7 @@
 /node.wasm
 /*.wasm
 !/tests/**/*.wasm
+tmp
 
 # Local environment and secrets
 .env

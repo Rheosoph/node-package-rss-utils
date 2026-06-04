@@ -50,10 +50,12 @@ Supported input formats include RSS, Atom, RDF, and JSON Feed. The parser
 returns the detected feed type, item count, warnings, the full parsed feed
 object, and the item array that most downstream nodes consume.
 
-This is the central parser for the package. Different publishers use feed fields
-in different ways, so this node normalizes common item data such as title, link,
-id, author, categories, summary, content, publication date, updated date, and
-release date into one predictable structure.
+This is the central parser for the package. When you parse a body fetched by an
+HTTP node, pass the original feed URL into `Source URL`; the parser uses it as
+the base URL for feeds that contain relative media, enclosure, or content links.
+Different publishers use feed fields in different ways, so this node normalizes
+common item data such as title, link, id, author, categories, summary, content,
+publication date, updated date, and release date into one predictable structure.
 
 ### Extract Feed Links
 
@@ -61,7 +63,10 @@ Finds feed links inside HTML pages.
 
 Use this when you have a normal website URL and need to discover available RSS,
 Atom, or JSON Feed URLs. The node scans HTML for alternate feed links and
-resolves relative links against the page URL.
+resolves relative links against the page URL. Provide the page URL as
+`Base URL` when the HTML contains links such as `/feed.xml` or `atom.xml`;
+unresolved relative links are skipped so downstream HTTP nodes only receive
+absolute `http://` or `https://` URLs.
 
 ### Search Feed Items
 

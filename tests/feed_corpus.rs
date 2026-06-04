@@ -325,6 +325,11 @@ fn run_node(
         "{name} failed with {:?}",
         result.error
     );
+    assert!(
+        result.activate_exec.is_empty(),
+        "{name} unexpectedly activated execution pins: {:?}",
+        result.activate_exec
+    );
     result
 }
 

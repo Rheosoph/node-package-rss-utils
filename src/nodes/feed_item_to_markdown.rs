@@ -57,6 +57,6 @@ impl WasmNode for FeedItemToMarkdownNode {
         );
 
         ctx.set_output("markdown", markdown);
-        ctx.success()
+        ctx.finish()
     }
 }

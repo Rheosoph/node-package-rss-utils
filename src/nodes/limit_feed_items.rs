@@ -32,6 +32,6 @@ impl WasmNode for LimitFeedItemsNode {
         let limit = ctx.get_i64("limit").unwrap_or(0).max(0) as usize;
         let limited_items = limit_feed_items(items, limit);
         set_items_outputs(&mut ctx, "limited_items", &limited_items);
-        ctx.success()
+        ctx.finish()
     }
 }

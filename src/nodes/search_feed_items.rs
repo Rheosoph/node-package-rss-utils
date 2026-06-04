@@ -32,6 +32,6 @@ impl WasmNode for SearchFeedItemsNode {
         let query = ctx.get_string("query").unwrap_or_default();
         let matched_items = search_feed_items(items, &query);
         set_items_outputs(&mut ctx, "matched_items", &matched_items);
-        ctx.success()
+        ctx.finish()
     }
 }

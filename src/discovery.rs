@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 
+use url::Url;
+
 pub(crate) fn normalize_feed_url(
     raw_url: &str,
     assume_https: bool,
@@ -13,22 +15,31 @@ pub(crate) fn normalize_feed_url(
         }
     }
 
-    if assume_https && !url.is_empty() && !has_url_scheme(&url) {
-        url = format!("https://{}", url.trim_start_matches('/'));
+    if assume_https && !url.is_empty() && !has_explicit_url_scheme(&url) {
+        if let Some(protocol_relative) = url.strip_prefix("//") {
+            url = format!("https://{protocol_relative}");
+        } else if !url.starts_with('/') {
+            url = format!("https://{url}");
+        }
     }
 
     url
 }
 
-pub(crate) fn has_url_scheme(url: &str) -> bool {
-    let Some(colon_index) = url.find(':') else {
+fn has_explicit_url_scheme(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once("://") else {
         return false;
     };
-    let scheme = &url[..colon_index];
     !scheme.is_empty()
         && scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+pub(crate) fn is_fetchable_http_url(url: &str) -> bool {
+    Url::parse(url.trim())
+        .map(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .unwrap_or(false)
 }
 
 pub(crate) fn is_probable_feed_url(url: &str) -> bool {
@@ -44,6 +55,7 @@ pub(crate) fn is_probable_feed_url(url: &str) -> bool {
 
 pub(crate) fn extract_feed_links(html: &str, base_url: &str) -> Vec<String> {
     let lower_html = html.to_ascii_lowercase();
+    let base_url = normalize_base_url(base_url);
     let mut cursor = 0;
     let mut links = Vec::new();
     let mut seen = HashSet::new();
@@ -67,8 +79,8 @@ pub(crate) fn extract_feed_links(html: &str, base_url: &str) -> Vec<String> {
                 || lower_tag.contains("jsonfeed"))
         {
             if let Some(href) = tag_attr(tag, "href") {
-                let resolved = resolve_url(base_url, href.trim());
-                if !resolved.is_empty() && seen.insert(resolved.to_ascii_lowercase()) {
+                let resolved = resolve_url(&base_url, href.trim());
+                if is_fetchable_http_url(&resolved) && seen.insert(resolved.to_ascii_lowercase()) {
                     links.push(resolved);
                 }
             }
@@ -136,52 +148,47 @@ fn is_attr_boundary(value: &str, start: usize, end: usize) -> bool {
 }
 
 pub(crate) fn resolve_url(base_url: &str, href: &str) -> String {
-    if href.is_empty() || has_url_scheme(href) {
+    let href = href.trim();
+    if href.is_empty() {
+        return String::new();
+    }
+
+    if Url::parse(href).is_ok() {
         return href.to_string();
     }
 
     if let Some(protocol_relative) = href.strip_prefix("//") {
-        let scheme = base_url
-            .split_once(':')
-            .map(|(scheme, _)| scheme)
-            .filter(|scheme| !scheme.is_empty())
-            .unwrap_or("https");
+        let scheme = Url::parse(base_url)
+            .ok()
+            .map(|url| url.scheme().to_string())
+            .filter(|scheme| matches!(scheme.as_str(), "http" | "https"))
+            .unwrap_or_else(|| "https".to_string());
         return format!("{scheme}://{protocol_relative}");
     }
 
-    if href.starts_with('/') {
-        if let Some(origin) = origin_from_url(base_url) {
-            return format!("{origin}{href}");
+    let base_url = normalize_base_url(base_url);
+    if let Ok(base_url) = Url::parse(&base_url) {
+        if let Ok(resolved) = base_url.join(href) {
+            return resolved.to_string();
         }
-        return href.to_string();
     }
 
-    if let Some(origin) = origin_from_url(base_url) {
-        let path = &base_url[origin.len()..];
-        let base_dir = if path.ends_with('/') {
-            path
-        } else {
-            path.rsplit_once('/')
-                .map(|(dir, _)| dir)
-                .filter(|dir| !dir.is_empty())
-                .unwrap_or("")
-        };
-        let separator = if base_dir.ends_with('/') { "" } else { "/" };
-        return format!("{origin}{base_dir}{separator}{href}");
-    }
-
-    match base_url.strip_suffix('/') {
-        Some(base) if !base.is_empty() => format!("{base}/{href}"),
-        _ if !base_url.is_empty() => format!("{base_url}/{href}"),
-        _ => href.to_string(),
-    }
+    href.to_string()
 }
 
-fn origin_from_url(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let host = rest.split('/').next()?;
-    if host.is_empty() {
-        return None;
+fn normalize_base_url(base_url: &str) -> String {
+    let mut base_url = base_url.trim().to_string();
+    if let Some(fragment_start) = base_url.find('#') {
+        base_url.truncate(fragment_start);
     }
-    Some(format!("{scheme}://{host}"))
+
+    if base_url.is_empty() || base_url.starts_with('/') {
+        return base_url;
+    }
+
+    if !has_explicit_url_scheme(&base_url) {
+        base_url = format!("https://{base_url}");
+    }
+
+    base_url
 }

@@ -24,6 +24,6 @@ impl WasmNode for DedupeFeedItemsNode {
         let items: Vec<FeedItem> = ctx.get_input_as("items").unwrap_or_default();
         let deduped_items = dedupe_feed_items(items);
         set_items_outputs(&mut ctx, "deduped_items", &deduped_items);
-        ctx.success()
+        ctx.finish()
     }
 }

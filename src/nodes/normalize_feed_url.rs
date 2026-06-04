@@ -59,6 +59,6 @@ impl WasmNode for NormalizeFeedUrlNode {
         ctx.set_output("was_changed", raw_url != normalized_url);
         ctx.set_output("is_probable_feed", is_probable_feed_url(&normalized_url));
         ctx.set_output("normalized_url", normalized_url);
-        ctx.success()
+        ctx.finish()
     }
 }

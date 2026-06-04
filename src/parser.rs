@@ -1,4 +1,5 @@
 use crate::dates::format_datetime;
+use crate::discovery::{is_fetchable_http_url, normalize_feed_url};
 use crate::types::{FeedItem, FeedMetadata, ParsedFeed};
 use feed_rs::model::{Entry, Feed as ParsedRsFeed, Link, Text};
 
@@ -7,9 +8,19 @@ pub(crate) fn parse_feed_document(feed_body: &str, source_url: &str) -> Result<P
         return Err("Feed body is empty".to_string());
     }
 
-    let feed = feed_rs::parser::parse(feed_body.as_bytes())
+    let base_uri = parser_base_uri(source_url);
+    let parser = feed_rs::parser::Builder::new()
+        .base_uri(base_uri.as_deref())
+        .build();
+    let feed = parser
+        .parse(feed_body.as_bytes())
         .map_err(|error| format!("Feed parse failed: {error}"))?;
     Ok(normalize_parsed_feed(feed, source_url))
+}
+
+fn parser_base_uri(source_url: &str) -> Option<String> {
+    let source_url = normalize_feed_url(source_url, true, true);
+    is_fetchable_http_url(&source_url).then_some(source_url)
 }
 
 fn normalize_parsed_feed(feed: ParsedRsFeed, source_url: &str) -> ParsedFeed {

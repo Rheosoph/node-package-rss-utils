@@ -46,6 +46,14 @@ src/nodes/feed_item_to_markdown.rs
 Shared code is split by responsibility: `parser.rs`, `dates.rs`,
 `filtering.rs`, `discovery.rs`, `formatting.rs`, and `types.rs`.
 
+When parsing a body fetched by another node, pass the original feed URL into
+`Parse Feed` as `source_url`. The parser uses it as the base URL for feeds that
+contain relative media, enclosure, or content links.
+
+`Extract Feed Links` only returns absolute HTTP(S) feed URLs. Relative feed
+links are resolved when `base_url` is provided; unresolved relative links are
+ignored so downstream HTTP nodes do not receive invalid request URLs.
+
 ## Release-Date Filtering
 
 `Filter Feed Items by Date` uses Flow-Like `Date` pins for inclusive

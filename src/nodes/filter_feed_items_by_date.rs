@@ -26,10 +26,18 @@ impl WasmNode for FilterFeedItemsByDateNode {
 
     fn run(&self, mut ctx: Context) -> ExecutionResult {
         let items: Vec<FeedItem> = ctx.get_input_as("items").unwrap_or_default();
+        let input_count = items.len();
         let released_from = input_date_value_to_string(ctx.get_input("released_from"));
         let released_to = input_date_value_to_string(ctx.get_input("released_to"));
         let date_field = ctx.get_string("date_field").unwrap_or_default();
         let include_undated = ctx.get_bool("include_undated").unwrap_or(false);
+
+        ctx.info(&format!(
+            "Filter Feed Items by Date input: items={input_count}, released_from='{}', released_to='{}', date_field='{}', include_undated={include_undated}",
+            log_value(&released_from),
+            log_value(&released_to),
+            log_value(&date_field)
+        ));
 
         let filtered_items = match filter_feed_items_by_date(
             items,
@@ -41,12 +49,40 @@ impl WasmNode for FilterFeedItemsByDateNode {
             },
         ) {
             Ok(items) => items,
-            Err(error) => return ctx.fail(error),
+            Err(error) => {
+                ctx.error(&format!(
+                    "Filter Feed Items by Date failed: items={input_count}, released_from='{}', released_to='{}', date_field='{}', include_undated={include_undated}, error='{error}'",
+                    log_value(&released_from),
+                    log_value(&released_to),
+                    log_value(&date_field)
+                ));
+                return ctx.fail(error);
+            }
         };
 
+        if input_count > 0 && filtered_items.is_empty() {
+            ctx.warn(&format!(
+                "Filter Feed Items by Date returned no items from {input_count} input item(s)"
+            ));
+        }
+        ctx.info(&format!(
+            "Filter Feed Items by Date succeeded: input_items={input_count}, output_items={}",
+            filtered_items.len()
+        ));
+
         set_items_outputs(&mut ctx, "filtered_items", &filtered_items);
-        ctx.success()
+        ctx.finish()
     }
+}
+
+fn log_value(value: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    let mut normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() > MAX_CHARS {
+        normalized = normalized.chars().take(MAX_CHARS).collect::<String>();
+        normalized.push_str("...");
+    }
+    normalized
 }
 
 fn add_date_inputs(node: &mut NodeDefinition) {

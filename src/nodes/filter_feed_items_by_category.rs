@@ -32,6 +32,6 @@ impl WasmNode for FilterFeedItemsByCategoryNode {
         let category = ctx.get_string("category").unwrap_or_default();
         let filtered_items = filter_feed_items_by_category(items, &category);
         set_items_outputs(&mut ctx, "filtered_items", &filtered_items);
-        ctx.success()
+        ctx.finish()
     }
 }
