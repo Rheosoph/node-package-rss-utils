@@ -29,7 +29,6 @@ mod tests {
         limit_feed_items, search_feed_items, FeedItemDateFilter,
     };
     use crate::formatting::feed_item_to_markdown;
-    use crate::nodes::build_feed_request::BuildFeedRequestNode;
     use crate::nodes::dedupe_feed_items::DedupeFeedItemsNode;
     use crate::nodes::extract_feed_links::ExtractFeedLinksNode;
     use crate::nodes::feed_item_to_markdown::FeedItemToMarkdownNode;
@@ -69,18 +68,6 @@ mod tests {
         assert_eq!(node.name, "normalize_feed_url");
         assert_eq!(node.category, "RSS/Utilities");
         assert_eq!(node.pins.len(), 6);
-    }
-
-    #[test]
-    fn build_feed_request_node_definition() {
-        let node = BuildFeedRequestNode.get_node();
-        assert_eq!(node.name, "build_feed_request");
-        assert_eq!(node.category, "RSS/Fetch");
-
-        let request_pin = node.pins.iter().find(|pin| pin.name == "request").unwrap();
-        assert_eq!(request_pin.data_type, VariableType::Struct);
-        assert_eq!(request_pin.enforce_schema, Some(true));
-        assert!(request_pin.schema.is_some());
     }
 
     #[test]

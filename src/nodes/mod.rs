@@ -1,4 +1,3 @@
-pub mod build_feed_request;
 pub mod dedupe_feed_items;
 pub mod extract_feed_links;
 pub mod feed_item_to_markdown;
