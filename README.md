@@ -9,6 +9,8 @@ Repository: https://github.com/Rheosoph/node-package-rss-utils
 
 Author: Felix Schultz, Rheosoph GmbH
 
+Store page copy: [STORE.md](STORE.md)
+
 ## Implemented Nodes
 
 | Node | Category | Purpose |
