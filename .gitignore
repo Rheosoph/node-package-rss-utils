@@ -39,3 +39,5 @@ Thumbs.db
 /tarpaulin-report.html
 *.profraw
 *.profdata
+.codacy/cli.sh
+.codacy/codacy.yaml
