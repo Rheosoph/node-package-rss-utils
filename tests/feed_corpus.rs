@@ -7,9 +7,9 @@ use serde_json::{json, Value};
 const CORPUS: &str = include_str!("feed_corpus.csv");
 
 #[test]
-fn feed_corpus_has_200_unique_public_feed_targets() {
+fn feed_corpus_has_unique_public_feed_targets() {
     let rows = corpus_rows();
-    assert_eq!(rows.len(), 200, "feed corpus should contain 200 feeds");
+    assert_eq!(rows.len(), 387, "feed corpus should contain 387 feeds");
 
     let mut seen = HashSet::new();
     for (category, url) in rows {
@@ -35,6 +35,8 @@ fn feed_corpus_covers_requested_validation_sources() {
     assert_eq!(counts.get("news"), Some(&50));
     assert_eq!(counts.get("tech"), Some(&50));
     assert_eq!(counts.get("github"), Some(&25));
+    assert_eq!(counts.get("news_de"), Some(&180));
+    assert_eq!(counts.get("news_dach"), Some(&7));
 }
 
 #[test]

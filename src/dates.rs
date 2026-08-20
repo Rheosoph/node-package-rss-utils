@@ -1,5 +1,6 @@
 use crate::types::FeedItem;
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,6 +38,61 @@ pub(crate) struct DateRange {
     pub(crate) end: DateTime<Utc>,
 }
 
+/// What a date string cannot say on its own.
+///
+/// Two feed date ambiguities have no answer inside the text itself: `IST` is
+/// +05:30, +01:00, or +02:00 depending on who published it, and `2 hours ago`
+/// means nothing without a reference instant. Supplying both here keeps the
+/// parser a pure function of its inputs, so tests can pin the clock instead of
+/// racing it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DateContext<'a> {
+    /// Country code of the feed's source URL, used to settle timezone
+    /// abbreviations that several regions share. `None` keeps the defaults
+    /// documented on [`named_timezone_offset`].
+    region: Option<&'a str>,
+    /// Instant that `now`, `yesterday`, and `2 hours ago` are measured from.
+    now: DateTime<Utc>,
+}
+
+impl<'a> DateContext<'a> {
+    /// Context for text typed by a user, such as a date filter bound.
+    pub(crate) fn current() -> Self {
+        Self {
+            region: None,
+            now: Utc::now(),
+        }
+    }
+
+    /// Context for dates read out of a feed fetched from `source_url`.
+    pub(crate) fn for_feed(source_url: &'a str) -> Self {
+        Self {
+            region: url_region(source_url),
+            now: Utc::now(),
+        }
+    }
+
+    /// Context with a pinned clock, so relative dates are testable.
+    #[cfg(test)]
+    pub(crate) fn with_now(now: DateTime<Utc>) -> Self {
+        Self { region: None, now }
+    }
+}
+
+/// Country code from a feed URL's host, when it has one.
+///
+/// Only two letter suffixes count: `.com` and `.org` say nothing about where a
+/// publisher sits, while `.de` or `.in` do.
+fn url_region(url: &str) -> Option<&str> {
+    let host = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = host.split(['/', '?', '#']).next()?;
+    let host = host.rsplit_once('@').map_or(host, |(_, rest)| rest);
+    let host = host.split(':').next()?;
+    let suffix = host.rsplit('.').next()?;
+
+    (suffix.len() == 2 && suffix.chars().all(|c| c.is_ascii_alphabetic())).then_some(suffix)
+}
+
 pub(crate) fn format_datetime(date: DateTime<Utc>) -> String {
     date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -49,8 +105,10 @@ pub(crate) fn format_datetime(date: DateTime<Utc>) -> String {
 /// handing the text to chrono, which rejects spellings that are common in the
 /// wild - most visibly the `CEST` style timezone abbreviations several European
 /// publishers emit, and dates that carry no timezone at all.
-pub(crate) fn parse_feed_timestamp(input: &str) -> Option<DateTime<Utc>> {
-    parse_date_range(input).ok().map(|range| range.start)
+pub(crate) fn parse_feed_timestamp(input: &str, context: DateContext<'_>) -> Option<DateTime<Utc>> {
+    parse_date_range_with(input, context)
+        .ok()
+        .map(|range| range.start)
 }
 
 pub(crate) fn item_release_timestamp(item: &FeedItem, date_field: DateField) -> Option<i64> {
@@ -128,6 +186,19 @@ fn date_object_to_string(value: &Value) -> String {
 }
 
 pub(crate) fn parse_date_range(input: &str) -> Result<DateRange, String> {
+    parse_date_range_with(input, DateContext::current())
+}
+
+/// Resolve date text, trying the cheapest readings first.
+///
+/// The text as written gets chrono's own parsers before anything else, so a
+/// well-formed date never pays for the rewriting below and can never be changed
+/// by it. Only once every direct reading has failed is the text normalized and
+/// the cascade run again.
+pub(crate) fn parse_date_range_with(
+    input: &str,
+    context: DateContext<'_>,
+) -> Result<DateRange, String> {
     let input = input.trim();
     if input.is_empty() {
         return Err("Date value is empty".to_string());
@@ -137,35 +208,58 @@ pub(crate) fn parse_date_range(input: &str) -> Result<DateRange, String> {
         return Ok(range);
     }
 
+    if let Some(date) = parse_datetime_candidate(input) {
+        return Ok(instant(date));
+    }
+
+    if let Some(range) = parse_relative_date_range(input, context) {
+        return Ok(range);
+    }
+
     if let Some(date) = parse_unix_timestamp(input) {
-        return Ok(DateRange {
-            start: date,
-            end: date,
-        });
+        return Ok(instant(date));
     }
 
-    if let Some(date) = parse_exact_datetime(input) {
-        return Ok(DateRange {
-            start: date,
-            end: date,
-        });
+    let normalized = normalize_feed_date_text(input, context);
+
+    if let Some(range) = parse_date_precision_range(&normalized) {
+        return Ok(range);
     }
 
-    Err(format!("Could not parse release date '{input}'"))
+    parse_datetime_candidate(&normalized)
+        .or_else(|| parse_zone_database_datetime(&normalized))
+        .or_else(|| parse_assuming_utc_for_unknown_timezone(&normalized))
+        .map(instant)
+        .ok_or_else(|| format!("Could not parse release date '{input}'"))
 }
 
-/// Resolve a single instant, first from the text as written and then from a
-/// normalized rewrite.
-///
-/// Trying the original first keeps well-formed dates on chrono's own RFC-3339
-/// and RFC-2822 parsers, so [`normalize_feed_date_text`] can only ever add
-/// support for spellings that already fail.
-fn parse_exact_datetime(input: &str) -> Option<DateTime<Utc>> {
-    let normalized = normalize_feed_date_text(input);
+fn instant(date: DateTime<Utc>) -> DateRange {
+    DateRange {
+        start: date,
+        end: date,
+    }
+}
 
-    parse_datetime_candidate(input)
-        .or_else(|| parse_datetime_candidate(&normalized))
-        .or_else(|| parse_assuming_utc_for_unknown_timezone(&normalized))
+/// Resolve a trailing zone database name, as in `... 12:34:56 Europe/Berlin`.
+///
+/// Unlike the abbreviations in [`named_timezone_offset`], these names carry no
+/// offset of their own - the zone's rules decide it, and the answer depends on
+/// the date. `Europe/Berlin` is +01:00 in January and +02:00 in July, so the
+/// offset is looked up at the timestamp being parsed. Reached only after the
+/// abbreviation table has had its turn, so the literal reading of `CET` still
+/// wins over the zone of the same name.
+fn parse_zone_database_datetime(input: &str) -> Option<DateTime<Utc>> {
+    let (head, zone) = input.trim().rsplit_once(' ')?;
+    let zone: Tz = zone.parse().ok()?;
+    let naive = parse_naive_datetime(head)?;
+
+    zone.from_local_datetime(&naive)
+        // A local time inside the "spring forward" gap does not exist and one
+        // inside the "fall back" overlap happens twice; take the first reading
+        // rather than dropping the date.
+        .earliest()
+        .or_else(|| zone.from_local_datetime(&naive).latest())
+        .map(|date| date.with_timezone(&Utc))
 }
 
 fn parse_datetime_candidate(input: &str) -> Option<DateTime<Utc>> {
@@ -183,20 +277,147 @@ fn parse_datetime_candidate(input: &str) -> Option<DateTime<Utc>> {
         .or_else(|| parse_naive_datetime_as_utc(input))
 }
 
-/// Last resort for dates whose trailing timezone label is not in
-/// [`named_timezone_offset`].
+/// Last resort for dates whose trailing timezone label neither
+/// [`named_timezone_offset`] nor the bundled zone database recognizes.
 ///
 /// Reading the wall-clock time as UTC can be off by the zone's real offset, but
 /// a slightly shifted release date still sorts and filters, whereas a missing
 /// one drops the item out of every date window.
 fn parse_assuming_utc_for_unknown_timezone(input: &str) -> Option<DateTime<Utc>> {
     let (head, label) = input.trim().rsplit_once(' ')?;
-    let is_label = (2..=5).contains(&label.len())
-        && label.chars().all(|c| c.is_ascii_alphabetic())
-        && !label.eq_ignore_ascii_case("am")
-        && !label.eq_ignore_ascii_case("pm");
 
-    is_label.then(|| parse_datetime_candidate(head)).flatten()
+    looks_like_timezone_label(label)
+        .then(|| parse_datetime_candidate(head))
+        .flatten()
+}
+
+/// Whether a trailing token reads as the name of a timezone.
+///
+/// Deliberately narrow: it has to start with a letter, so numeric offsets, bare
+/// years, and clock times are left for the parsers that can actually read them.
+fn looks_like_timezone_label(label: &str) -> bool {
+    let label = label.trim_matches(|c| c == '(' || c == ')');
+
+    if label.len() > 40
+        || label.eq_ignore_ascii_case("am")
+        || label.eq_ignore_ascii_case("pm")
+        || !label.starts_with(|c: char| c.is_ascii_alphabetic())
+    {
+        return false;
+    }
+
+    label
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
+}
+
+/// Read a date stated as an offset from now, such as `2 hours ago`.
+///
+/// Feeds do this occasionally, and it is a natural way to write a filter bound
+/// (`released_from: "7 days ago"`). Day names resolve to whole days, matching
+/// how `2026-06-04` covers its whole day; everything else is a single instant.
+fn parse_relative_date_range(input: &str, context: DateContext<'_>) -> Option<DateRange> {
+    let text = collapse_whitespace(input).to_lowercase();
+    let now = context.now;
+
+    match text.as_str() {
+        "now" | "just now" | "right now" => return Some(instant(now)),
+        "today" => return day_range(now, 0),
+        "yesterday" => return day_range(now, -1),
+        "tomorrow" => return day_range(now, 1),
+        _ => {}
+    }
+
+    // "about 2 hours ago" and "~2 hours ago" mean the same as "2 hours ago".
+    let mut tokens: Vec<&str> = text
+        .split(' ')
+        .map(|token| token.trim_start_matches('~'))
+        .filter(|token| {
+            !token.is_empty()
+                && !matches!(
+                    *token,
+                    "about" | "approximately" | "around" | "roughly" | "over" | "almost" | "nearly"
+                )
+        })
+        .collect();
+
+    if tokens.first() == Some(&"posted") || tokens.first() == Some(&"published") {
+        tokens.remove(0);
+    }
+
+    let (amount, unit, backwards) = match tokens.as_slice() {
+        [amount, unit, "ago"] => (relative_amount(amount)?, *unit, true),
+        [fused, "ago"] => split_fused_amount(fused)?,
+        ["in", amount, unit] => (relative_amount(amount)?, *unit, false),
+        ["last" | "past" | "previous", unit] => (1, *unit, true),
+        ["next" | "coming", unit] => (1, *unit, false),
+        _ => return None,
+    };
+
+    shift_from(now, amount, unit, backwards).map(instant)
+}
+
+fn day_range(now: DateTime<Utc>, offset_days: i64) -> Option<DateRange> {
+    let date = now
+        .date_naive()
+        .checked_add_signed(Duration::try_days(offset_days)?)?;
+
+    range_for_date_parts(date.year(), date.month(), date.day(), DatePrecision::Day)
+}
+
+fn relative_amount(token: &str) -> Option<u32> {
+    match token {
+        "a" | "an" | "one" => Some(1),
+        "two" => Some(2),
+        "three" => Some(3),
+        _ => token.parse::<u32>().ok(),
+    }
+}
+
+/// Split the compact `2h` / `30m` spelling into its number and unit.
+fn split_fused_amount(token: &str) -> Option<(u32, &str, bool)> {
+    let split = token.find(|c: char| !c.is_ascii_digit())?;
+    let (amount, unit) = token.split_at(split);
+
+    Some((amount.parse().ok()?, unit, true))
+}
+
+fn shift_from(
+    now: DateTime<Utc>,
+    amount: u32,
+    unit: &str,
+    backwards: bool,
+) -> Option<DateTime<Utc>> {
+    let months = match unit {
+        "mo" | "mon" | "mos" | "month" | "months" => Some(amount),
+        "y" | "yr" | "yrs" | "year" | "years" => amount.checked_mul(12),
+        _ => None,
+    };
+
+    if let Some(months) = months {
+        let months = Months::new(months);
+        return if backwards {
+            now.checked_sub_months(months)
+        } else {
+            now.checked_add_months(months)
+        };
+    }
+
+    let amount = i64::from(amount);
+    let span = match unit {
+        "s" | "sec" | "secs" | "second" | "seconds" => Duration::try_seconds(amount),
+        "m" | "min" | "mins" | "minute" | "minutes" => Duration::try_minutes(amount),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Duration::try_hours(amount),
+        "d" | "day" | "days" => Duration::try_days(amount),
+        "w" | "wk" | "wks" | "week" | "weeks" => Duration::try_weeks(amount),
+        _ => None,
+    }?;
+
+    if backwards {
+        now.checked_sub_signed(span)
+    } else {
+        now.checked_add_signed(span)
+    }
 }
 
 fn parse_http_date_to_utc(input: &str) -> Option<DateTime<Utc>> {
@@ -223,8 +444,40 @@ fn system_time_to_utc(time: SystemTime) -> Option<DateTime<Utc>> {
     }
 }
 
+/// How a date string opens, used to pick which format family can match it.
+///
+/// chrono re-reads a format string on every `parse_from_str`, so running the
+/// whole list against every input costs far more than the parse itself. The
+/// shape rules out most of the list up front.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DateShape {
+    /// `2026-06-04...`, `2026/06/04...`, `20260604T...`
+    YearFirst,
+    /// `04 Jun 2026...`
+    DayFirst,
+    /// `Jun 04 2026...`, `June 4, 2026...`
+    MonthFirst,
+    Unknown,
+}
+
+fn date_shape(input: &str) -> DateShape {
+    let mut characters = input.chars();
+    match characters.next() {
+        Some(first) if first.is_ascii_digit() => {
+            let digits = 1 + characters.take_while(char::is_ascii_digit).count();
+            match digits {
+                1..=2 => DateShape::DayFirst,
+                4.. => DateShape::YearFirst,
+                _ => DateShape::Unknown,
+            }
+        }
+        Some(first) if first.is_alphabetic() => DateShape::MonthFirst,
+        _ => DateShape::Unknown,
+    }
+}
+
 fn parse_offset_datetime(input: &str) -> Option<DateTime<Utc>> {
-    const FORMATS: &[&str] = &[
+    const YEAR_FIRST: &[&str] = &[
         "%Y-%m-%dT%H:%M:%S%.f%z",
         "%Y-%m-%dT%H:%M:%S%.f %z",
         "%Y-%m-%dT%H:%M%z",
@@ -235,28 +488,53 @@ fn parse_offset_datetime(input: &str) -> Option<DateTime<Utc>> {
         "%Y/%m/%d %H:%M:%S%.f %:z",
         "%Y/%m/%d %H:%M:%S%.f %z",
         "%Y%m%dT%H%M%S%z",
-        "%a, %d %b %Y %H:%M:%S %z",
-        "%a, %e %b %Y %H:%M:%S %z",
+    ];
+    const DAY_FIRST: &[&str] = &[
         "%d %b %Y %H:%M:%S %z",
         "%e %b %Y %H:%M:%S %z",
         "%d %b %Y %H:%M %z",
         "%e %b %Y %H:%M %z",
+    ];
+    const MONTH_FIRST: &[&str] = &[
+        "%a, %d %b %Y %H:%M:%S %z",
+        "%a, %e %b %Y %H:%M:%S %z",
         "%b %d %Y %H:%M:%S %z",
         "%a %b %e %H:%M:%S %z %Y",
         "%a %b %d %H:%M:%S %z %Y",
     ];
 
-    FORMATS.iter().find_map(|format| {
-        DateTime::parse_from_str(input, format)
-            .map(|date| date.with_timezone(&Utc))
-            .ok()
-    })
+    formats_for(input, YEAR_FIRST, DAY_FIRST, MONTH_FIRST)
+        .iter()
+        .find_map(|format| {
+            DateTime::parse_from_str(input, format)
+                .map(|date| date.with_timezone(&Utc))
+                .ok()
+        })
+}
+
+/// The format family matching `input`'s shape, or everything when it has none.
+fn formats_for<'a>(
+    input: &str,
+    year_first: &'a [&'static str],
+    day_first: &'a [&'static str],
+    month_first: &'a [&'static str],
+) -> &'a [&'static str] {
+    match date_shape(input) {
+        DateShape::YearFirst => year_first,
+        DateShape::DayFirst => day_first,
+        DateShape::MonthFirst => month_first,
+        DateShape::Unknown => &[],
+    }
 }
 
 /// Dates that carry no timezone at all are read as UTC, matching how RFC 2822
 /// asks readers to treat the `-0000` "offset unknown" marker.
 fn parse_naive_datetime_as_utc(input: &str) -> Option<DateTime<Utc>> {
-    const FORMATS: &[&str] = &[
+    parse_naive_datetime(input).map(|date| Utc.from_utc_datetime(&date))
+}
+
+fn parse_naive_datetime(input: &str) -> Option<NaiveDateTime> {
+    const YEAR_FIRST: &[&str] = &[
         "%Y-%m-%dT%H:%M:%S%.f",
         "%Y-%m-%dT%H:%M",
         "%Y-%m-%d %H:%M:%S%.f",
@@ -265,10 +543,17 @@ fn parse_naive_datetime_as_utc(input: &str) -> Option<DateTime<Utc>> {
         "%Y/%m/%d %H:%M",
         "%Y%m%dT%H%M%S",
         "%Y%m%dT%H%M%SZ",
+        "%Y-%m-%d %I:%M:%S %p",
+        "%Y-%m-%d %I:%M %p",
+    ];
+    const DAY_FIRST: &[&str] = &[
         "%d %b %Y %H:%M:%S",
         "%e %b %Y %H:%M:%S",
         "%d %b %Y %H:%M",
         "%e %b %Y %H:%M",
+        "%d %b %Y %I:%M:%S %p",
+    ];
+    const MONTH_FIRST: &[&str] = &[
         "%b %d %Y %H:%M:%S",
         "%B %e, %Y %H:%M:%S",
         "%b %e, %Y %H:%M:%S",
@@ -276,16 +561,11 @@ fn parse_naive_datetime_as_utc(input: &str) -> Option<DateTime<Utc>> {
         "%b %e, %Y %I:%M:%S %p",
         "%B %e, %Y %I:%M %p",
         "%b %e, %Y %I:%M %p",
-        "%d %b %Y %I:%M:%S %p",
-        "%Y-%m-%d %I:%M:%S %p",
-        "%Y-%m-%d %I:%M %p",
     ];
 
-    FORMATS.iter().find_map(|format| {
-        NaiveDateTime::parse_from_str(input, format)
-            .ok()
-            .map(|date| Utc.from_utc_datetime(&date))
-    })
+    formats_for(input, YEAR_FIRST, DAY_FIRST, MONTH_FIRST)
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(input, format).ok())
 }
 
 fn parse_date_precision_range(input: &str) -> Option<DateRange> {
@@ -386,23 +666,16 @@ fn range_for_date_parts(
 }
 
 fn parse_named_date(input: &str) -> Option<DateRange> {
-    const FORMATS: &[&str] = &[
-        "%B %e, %Y",
-        "%b %e, %Y",
-        "%B %e %Y",
-        "%b %e %Y",
-        "%e %B %Y",
-        "%e %b %Y",
-        "%d.%m.%Y",
-    ];
+    const YEAR_FIRST: &[&str] = &[];
+    const DAY_FIRST: &[&str] = &["%e %B %Y", "%e %b %Y", "%d.%m.%Y"];
+    const MONTH_FIRST: &[&str] = &["%B %e, %Y", "%b %e, %Y", "%B %e %Y", "%b %e %Y"];
 
-    let normalized = normalize_feed_date_text(input);
-    FORMATS.iter().find_map(|format| {
-        let date = NaiveDate::parse_from_str(input, format)
-            .or_else(|_| NaiveDate::parse_from_str(&normalized, format))
-            .ok()?;
-        range_for_date_parts(date.year(), date.month(), date.day(), DatePrecision::Day)
-    })
+    formats_for(input, YEAR_FIRST, DAY_FIRST, MONTH_FIRST)
+        .iter()
+        .find_map(|format| {
+            let date = NaiveDate::parse_from_str(input, format).ok()?;
+            range_for_date_parts(date.year(), date.month(), date.day(), DatePrecision::Day)
+        })
 }
 
 fn parse_unix_timestamp(input: &str) -> Option<DateTime<Utc>> {
@@ -446,14 +719,40 @@ fn parse_unix_timestamp(input: &str) -> Option<DateTime<Utc>> {
 /// Only reached after the text as written has already failed to parse, so every
 /// rule here is additive: it turns spellings feeds actually publish into
 /// equivalent ones, and never changes a date that was readable to begin with.
-fn normalize_feed_date_text(input: &str) -> String {
-    let collapsed = collapse_whitespace(input);
+fn normalize_feed_date_text(input: &str, context: DateContext<'_>) -> String {
+    let expanded = expand_cjk_date_markers(input);
+    let collapsed = collapse_whitespace(&expanded);
     let body = strip_leading_weekday(strip_trailing_comment(&collapsed));
 
     body.split(' ')
-        .map(normalize_date_token)
+        .map(|token| normalize_date_token(token, context))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Turn `2026年8月20日 16時11分18秒` into `2026-8-20 16:11:18`.
+///
+/// CJK dates mark each field with a character instead of separating them, so
+/// the markers are swapped for the separators chrono expects.
+fn expand_cjk_date_markers(input: &str) -> String {
+    if !input.contains(['年', '月', '日', '時', '分', '秒', '时']) {
+        return input.to_string();
+    }
+
+    let mut expanded = String::with_capacity(input.len());
+    for character in input.chars() {
+        match character {
+            '年' | '月' => expanded.push('-'),
+            '時' | '时' | '分' => expanded.push(':'),
+            '日' => expanded.push(' '),
+            '秒' => {}
+            _ => expanded.push(character),
+        }
+    }
+
+    // The day and second markers are terminators, so they can leave a dangling
+    // separator behind: "2026-8-20 " and "16:11:18".
+    expanded.trim_end_matches([':', '-', ' ']).to_string()
 }
 
 fn collapse_whitespace(input: &str) -> String {
@@ -515,7 +814,7 @@ fn strip_leading_weekday(input: &str) -> &str {
     }
 }
 
-fn normalize_date_token(token: &str) -> String {
+fn normalize_date_token(token: &str, context: DateContext<'_>) -> String {
     let core = token.trim_end_matches([',', '.']);
     if core.is_empty() {
         return token.to_string();
@@ -525,7 +824,7 @@ fn normalize_date_token(token: &str) -> String {
         return month.to_string();
     }
 
-    if let Some(offset) = named_timezone_offset(core) {
+    if let Some(offset) = named_timezone_offset(core, context.region) {
         return offset.to_string();
     }
 
@@ -764,6 +1063,188 @@ const MONTH_NAMES: &[(&str, &str)] = &[
     ("grudnia", "Dec"),
     ("grudzień", "Dec"),
     ("gru", "Dec"),
+    // Czech. Croatian and Slovene reuse several of these stems for different
+    // months ("listopad" is November here and October there), so those two
+    // languages are deliberately left out rather than guessed at.
+    ("ledna", "Jan"),
+    ("leden", "Jan"),
+    ("února", "Feb"),
+    ("únor", "Feb"),
+    ("března", "Mar"),
+    ("březen", "Mar"),
+    ("dubna", "Apr"),
+    ("duben", "Apr"),
+    ("května", "May"),
+    ("květen", "May"),
+    ("června", "Jun"),
+    ("červen", "Jun"),
+    ("července", "Jul"),
+    ("červenec", "Jul"),
+    ("srpna", "Aug"),
+    ("srpen", "Aug"),
+    ("září", "Sep"),
+    ("října", "Oct"),
+    ("říjen", "Oct"),
+    ("listopadu", "Nov"),
+    ("prosince", "Dec"),
+    ("prosinec", "Dec"),
+    // Hungarian.
+    ("január", "Jan"),
+    ("február", "Feb"),
+    ("március", "Mar"),
+    ("április", "Apr"),
+    ("május", "May"),
+    ("június", "Jun"),
+    ("július", "Jul"),
+    ("augusztus", "Aug"),
+    ("szeptember", "Sep"),
+    // Romanian.
+    ("ianuarie", "Jan"),
+    ("februarie", "Feb"),
+    ("martie", "Mar"),
+    ("aprilie", "Apr"),
+    ("iunie", "Jun"),
+    ("iulie", "Jul"),
+    ("septembrie", "Sep"),
+    ("octombrie", "Oct"),
+    ("noiembrie", "Nov"),
+    ("decembrie", "Dec"),
+    // Finnish.
+    ("tammikuuta", "Jan"),
+    ("tammikuu", "Jan"),
+    ("helmikuuta", "Feb"),
+    ("helmikuu", "Feb"),
+    ("maaliskuuta", "Mar"),
+    ("maaliskuu", "Mar"),
+    ("huhtikuuta", "Apr"),
+    ("huhtikuu", "Apr"),
+    ("toukokuuta", "May"),
+    ("toukokuu", "May"),
+    ("kesäkuuta", "Jun"),
+    ("kesäkuu", "Jun"),
+    ("heinäkuuta", "Jul"),
+    ("heinäkuu", "Jul"),
+    ("elokuuta", "Aug"),
+    ("elokuu", "Aug"),
+    ("syyskuuta", "Sep"),
+    ("syyskuu", "Sep"),
+    ("lokakuuta", "Oct"),
+    ("lokakuu", "Oct"),
+    ("marraskuuta", "Nov"),
+    ("marraskuu", "Nov"),
+    ("joulukuuta", "Dec"),
+    ("joulukuu", "Dec"),
+    // Turkish. Rust lowercases "I" to "i" rather than Turkish "ı", so the
+    // dotless spellings are listed alongside the ASCII ones.
+    ("ocak", "Jan"),
+    ("şubat", "Feb"),
+    ("mart", "Mar"),
+    ("nisan", "Apr"),
+    ("mayıs", "May"),
+    ("mayis", "May"),
+    ("haziran", "Jun"),
+    ("temmuz", "Jul"),
+    ("ağustos", "Aug"),
+    ("eylül", "Sep"),
+    ("ekim", "Oct"),
+    ("kasım", "Nov"),
+    ("kasim", "Nov"),
+    ("aralık", "Dec"),
+    ("aralik", "Dec"),
+    // Indonesian and Malay.
+    ("maret", "Mar"),
+    ("agustus", "Aug"),
+    // Russian, in both the genitive form dates use and the nominative.
+    ("января", "Jan"),
+    ("январь", "Jan"),
+    ("февраля", "Feb"),
+    ("февраль", "Feb"),
+    ("марта", "Mar"),
+    ("март", "Mar"),
+    ("апреля", "Apr"),
+    ("апрель", "Apr"),
+    ("мая", "May"),
+    ("май", "May"),
+    ("июня", "Jun"),
+    ("июнь", "Jun"),
+    ("июля", "Jul"),
+    ("июль", "Jul"),
+    ("августа", "Aug"),
+    ("август", "Aug"),
+    ("сентября", "Sep"),
+    ("сентябрь", "Sep"),
+    ("октября", "Oct"),
+    ("октябрь", "Oct"),
+    ("ноября", "Nov"),
+    ("ноябрь", "Nov"),
+    ("декабря", "Dec"),
+    ("декабрь", "Dec"),
+    // Ukrainian.
+    ("січня", "Jan"),
+    ("січень", "Jan"),
+    ("лютого", "Feb"),
+    ("лютий", "Feb"),
+    ("березня", "Mar"),
+    ("березень", "Mar"),
+    ("квітня", "Apr"),
+    ("квітень", "Apr"),
+    ("травня", "May"),
+    ("травень", "May"),
+    ("червня", "Jun"),
+    ("червень", "Jun"),
+    ("липня", "Jul"),
+    ("липень", "Jul"),
+    ("серпня", "Aug"),
+    ("серпень", "Aug"),
+    ("вересня", "Sep"),
+    ("вересень", "Sep"),
+    ("жовтня", "Oct"),
+    ("жовтень", "Oct"),
+    ("листопада", "Nov"),
+    ("листопад", "Nov"),
+    ("грудня", "Dec"),
+    ("грудень", "Dec"),
+    // Greek, in the genitive form dates use.
+    ("ιανουαρίου", "Jan"),
+    ("ιανουάριος", "Jan"),
+    ("φεβρουαρίου", "Feb"),
+    ("φεβρουάριος", "Feb"),
+    ("μαρτίου", "Mar"),
+    ("μάρτιος", "Mar"),
+    ("απριλίου", "Apr"),
+    ("απρίλιος", "Apr"),
+    ("μαΐου", "May"),
+    ("μάιος", "May"),
+    ("ιουνίου", "Jun"),
+    ("ιούνιος", "Jun"),
+    ("ιουλίου", "Jul"),
+    ("ιούλιος", "Jul"),
+    ("αυγούστου", "Aug"),
+    ("αύγουστος", "Aug"),
+    ("σεπτεμβρίου", "Sep"),
+    ("σεπτέμβριος", "Sep"),
+    ("οκτωβρίου", "Oct"),
+    ("οκτώβριος", "Oct"),
+    ("νοεμβρίου", "Nov"),
+    ("νοέμβριος", "Nov"),
+    ("δεκεμβρίου", "Dec"),
+    ("δεκέμβριος", "Dec"),
+    // Arabic, Levantine and Gulf spellings.
+    ("يناير", "Jan"),
+    ("فبراير", "Feb"),
+    ("مارس", "Mar"),
+    ("أبريل", "Apr"),
+    ("ابريل", "Apr"),
+    ("مايو", "May"),
+    ("يونيو", "Jun"),
+    ("يوليو", "Jul"),
+    ("أغسطس", "Aug"),
+    ("اغسطس", "Aug"),
+    ("سبتمبر", "Sep"),
+    ("أكتوبر", "Oct"),
+    ("اكتوبر", "Oct"),
+    ("نوفمبر", "Nov"),
+    ("ديسمبر", "Dec"),
 ];
 
 /// Numeric offset for a named timezone.
@@ -774,13 +1255,18 @@ const MONTH_NAMES: &[(&str, &str)] = &[
 /// the reading feeds use most: `IST` as India, `CST` as US Central, `BST` as
 /// British Summer. Zone names without a daylight marker (`ET`, `PT`) resolve to
 /// standard time and can therefore be an hour off during summer.
-fn named_timezone_offset(token: &str) -> Option<&'static str> {
+fn named_timezone_offset(token: &str, region: Option<&str>) -> Option<&'static str> {
     let token = token.trim_matches(|c: char| c == ',' || c == '.' || c == '(' || c == ')');
     if token.is_empty() || !token.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
 
-    Some(match token.to_ascii_uppercase().as_str() {
+    let token = token.to_ascii_uppercase();
+    if let Some(offset) = regional_timezone_offset(&token, region) {
+        return Some(offset);
+    }
+
+    Some(match token.as_str() {
         "Z" | "ZULU" | "UT" | "UTC" | "UCT" | "GMT" | "WET" | "WEZ" => "+0000",
         "BST" | "WEST" | "CET" | "MET" | "MEZ" | "WAT" => "+0100",
         "CEST" | "MEST" | "MESZ" | "EET" | "SAST" | "CAT" => "+0200",
@@ -809,6 +1295,34 @@ fn named_timezone_offset(token: &str) -> Option<&'static str> {
         "AKST" => "-0900",
         "HDT" | "HADT" => "-0900",
         "HST" | "HAST" => "-1000",
+        _ => return None,
+    })
+}
+
+/// Resolve the abbreviations that mean different things in different countries,
+/// using the feed URL's country code.
+///
+/// `IST` is the worst offender: India, Ireland, and Israel all claim it. Without
+/// a country code the defaults in [`named_timezone_offset`] apply, so this only
+/// ever corrects a reading, never introduces one.
+fn regional_timezone_offset(token: &str, region: Option<&str>) -> Option<&'static str> {
+    let region = region?;
+
+    Some(match (token, region) {
+        ("IST", "ie") => "+0100",
+        ("IST", "il") | ("IDT", "il") => "+0300",
+        ("CST", "cn") | ("CST", "tw") | ("CST", "hk") | ("CST", "mo") => "+0800",
+        ("CST", "cu") => "-0500",
+        ("CDT", "cu") => "-0400",
+        ("BST", "bd") => "+0600",
+        ("PST", "ph") | ("PHT", "ph") => "+0800",
+        ("AST", "sa")
+        | ("AST", "kw")
+        | ("AST", "bh")
+        | ("AST", "qa")
+        | ("AST", "iq")
+        | ("AST", "ye") => "+0300",
+        ("WST", "ws") => "+1300",
         _ => return None,
     })
 }

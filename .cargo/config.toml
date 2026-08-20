@@ -1,0 +1,11 @@
+# chrono-tz bundles the whole IANA database by default, which costs about
+# 900 KB in the built component. The package only needs zone names that feeds
+# actually stamp on their dates, so the build is filtered down to the major
+# world zones plus the POSIX style names. Zone names outside this list still
+# resolve - the parser falls back to reading them as UTC - they just lose the
+# exact offset.
+#
+# This filter is part of the build contract: dropping it changes which zone
+# names parse exactly, so keep it in sync with the docs in README.md.
+[env]
+CHRONO_TZ_TIMEZONE_FILTER = "(America/(New_York|Chicago|Denver|Phoenix|Los_Angeles|Anchorage|Halifax|St_Johns|Toronto|Vancouver|Mexico_City|Bogota|Lima|Santiago|Sao_Paulo|Argentina/Buenos_Aires|Caracas)|Europe/(London|Dublin|Lisbon|Paris|Brussels|Amsterdam|Berlin|Madrid|Rome|Zurich|Vienna|Prague|Warsaw|Budapest|Stockholm|Oslo|Copenhagen|Helsinki|Athens|Bucharest|Istanbul|Kyiv|Kiev|Moscow)|Asia/(Jerusalem|Dubai|Karachi|Kolkata|Calcutta|Kathmandu|Dhaka|Bangkok|Jakarta|Shanghai|Hong_Kong|Singapore|Manila|Taipei|Seoul|Tokyo)|Australia/(Perth|Darwin|Brisbane|Adelaide|Sydney|Melbourne|Hobart)|Pacific/(Auckland|Honolulu|Fiji)|Africa/(Casablanca|Lagos|Cairo|Johannesburg|Nairobi)|Atlantic/(Reykjavik|Azores)|Indian/Maldives|UTC|GMT|EST|MST|HST|CET|EET|MET|WET|EST5EDT|CST6CDT|MST7MDT|PST8PDT|Etc/.*)"

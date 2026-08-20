@@ -58,20 +58,52 @@ ignored so downstream HTTP nodes do not receive invalid request URLs.
 
 `dates.rs` holds one tolerant parser, used both for the `released_from` and
 `released_to` bounds and - registered as feed-rs' timestamp parser - for every
-date inside a feed document. It supports RFC3339, RFC2822, HTTP-date, Unix
-seconds/milliseconds/microseconds/nanoseconds, `YYYY`, `YYYY-MM`, `YYYY-MM-DD`,
-`YYYYMMDD`, and named dates such as `June 4, 2026`.
+date inside a feed document. Text is always tried as written first, so a
+well-formed date goes straight to chrono and none of the repair below can
+change it.
 
-Feeds regularly stray from those specifications, so the parser also reads
-timezone names beyond the short RFC 2822 list (`CEST`, `MESZ`, `IST`, `AEST`,
-and friends), `GMT+2` style offsets, localized weekday and month names, single
-digit hours, the `24:00` spelling of midnight, and dates carrying no timezone at
-all, which are read as UTC. A date that still cannot be read is reported through
-the `Parse Feed` warnings so the offending text is visible.
+Standard forms: RFC3339, RFC2822, HTTP-date, Unix
+seconds/milliseconds/microseconds/nanoseconds, `YYYY`, `YYYY-MM`, `YYYY-MM-DD`,
+`YYYYMMDD`, ISO basic (`20260604T123456Z`), and named dates such as
+`June 4, 2026`.
+
+Feeds stray from all of those, so the parser also reads:
+
+- Timezone names beyond the short RFC 2822 list: `CEST`, `MESZ`, `IST`, `AEST`,
+  and around sixty more, plus `GMT+2` and `UTC+02:00` style offsets.
+- Zone database names such as `Europe/Berlin` or `EST5EDT`, resolved against the
+  date being parsed so summer and winter offsets both come out right.
+- Localized weekday and month names across roughly twenty languages, including
+  Cyrillic, Greek, and Arabic script, and CJK field markers (`2026年6月4日`).
+- Dates stated relative to now: `2 hours ago`, `yesterday`, `last week`. These
+  work as filter bounds too, so `released_from` can be `7 days ago`.
+- Single digit hours, the `24:00` spelling of midnight, `(CEST)` comments, ISO
+  decimal commas, and dates carrying no timezone at all, which are read as UTC.
+
+Abbreviations that several countries share are settled by the feed URL's country
+code: `IST` is +05:30 by default, +01:00 from a `.ie` feed, +03:00 from `.il`. A
+date whose zone name is recognized by neither the abbreviation table nor the zone
+database is read as UTC rather than dropped, since a shifted release date still
+sorts and filters while a missing one leaves the item out of every window. A date
+that still cannot be read is reported through the `Parse Feed` warnings with the
+offending text.
+
+RSS has no item update element, so feeds borrow `atom:updated` or
+`dcterms:modified`. feed-rs ignores both; the parser reads them back, which gives
+`date_field: "updated"` something of its own to compare.
 
 Date-only values expand to the whole day, month, or year. `Filter Feed Items by
 Date` uses Flow-Like `Date` pins for its bounds; programmatic callers may still
 pass strings or wrapped Flow-Like date objects.
+
+### Zone database size
+
+The zone database is filtered at build time by `CHRONO_TZ_TIMEZONE_FILTER` in
+`.cargo/config.toml`, which keeps the major world zones and trims about 700 KB
+off the built component. Zone names outside that list still resolve - they fall
+back to being read as UTC - they just lose their exact offset. Widen the filter
+if a feed you care about needs one.
+
 
 ## Validation Corpus
 
@@ -79,6 +111,13 @@ pass strings or wrapped Flow-Like date objects.
 50 Reddit feeds, 25 AWS feeds, 50 news feeds, 50 technology feeds, and 25
 GitHub Atom feeds. Normal tests validate the corpus structure and coverage
 without making live network calls.
+
+`tests/date_corpus.txt` pins how date text is read: real values sampled from 300
+live feeds alongside one case per parser rule, and inputs that must be refused so
+article titles never become release dates. Every row is also chopped, padded, and
+byte-swapped to check the parser cannot panic - the component is built with
+`panic = "abort"`, so a panic takes down the workflow rather than one item.
+
 
 ## Node Ideas
 

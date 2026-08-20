@@ -98,9 +98,12 @@ timestamps, `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, and named dates such as
 filter like `2026-06-04` includes all matching items on that calendar day.
 
 The same tolerant reader is used for the dates inside the feed itself, so items
-from publishers that stamp `pubDate` with a timezone name such as `CEST`, or
-with no timezone at all, still carry a release date and stay inside date
-windows.
+from publishers that stamp `pubDate` with a timezone name such as `CEST`, with a
+zone name such as `Europe/Berlin`, with a localized month name, or with no
+timezone at all, still carry a release date and stay inside date windows.
+
+Bounds can also be written relative to now, such as `7 days ago`, `yesterday`,
+or `last week`, which is usually what a scheduled workflow wants.
 
 You can choose which item date to compare:
 

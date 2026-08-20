@@ -16,7 +16,8 @@ categories = ["wasm", "web-programming"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-chrono = { version = "0.4.45", default-features = false, features = ["std", "serde"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std", "serde"] }
+chrono-tz = { version = "0.10.4", default-features = false, features = ["case-insensitive", "filter-by-regex"] }
 feed-rs = "2.3.1"
 flow-like-wasm-sdk = "0.3.7"
 httpdate = "1.0.3"

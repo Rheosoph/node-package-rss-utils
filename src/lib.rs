@@ -20,7 +20,12 @@ wasm_main!();
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dates::{format_datetime, input_date_value_to_string, parse_date_range};
+    use chrono::Utc;
+
+    use crate::dates::{
+        format_datetime, input_date_value_to_string, parse_date_range, parse_date_range_with,
+        DateContext,
+    };
     use crate::discovery::{
         extract_feed_links, is_fetchable_http_url, normalize_feed_url, resolve_url,
     };
@@ -444,6 +449,287 @@ mod tests {
         }
     }
 
+    /// `2 hours ago` has no meaning without a reference instant, so the clock is
+    /// supplied by the caller and pinned here.
+    #[test]
+    fn date_parser_reads_dates_stated_as_an_offset_from_now() {
+        let now = parse_date_range("2026-06-04T12:34:56Z").unwrap().start;
+        let cases = [
+            ("now", "2026-06-04T12:34:56Z"),
+            ("2 hours ago", "2026-06-04T10:34:56Z"),
+            ("about 2 hours ago", "2026-06-04T10:34:56Z"),
+            ("~2 hours ago", "2026-06-04T10:34:56Z"),
+            ("2h ago", "2026-06-04T10:34:56Z"),
+            ("an hour ago", "2026-06-04T11:34:56Z"),
+            ("30 minutes ago", "2026-06-04T12:04:56Z"),
+            ("7 days ago", "2026-05-28T12:34:56Z"),
+            ("last week", "2026-05-28T12:34:56Z"),
+            ("3 months ago", "2026-03-04T12:34:56Z"),
+            ("1 year ago", "2025-06-04T12:34:56Z"),
+            ("in 3 days", "2026-06-07T12:34:56Z"),
+        ];
+
+        for (input, expected) in cases {
+            let parsed = parse_date_range_with(input, DateContext::with_now(now))
+                .unwrap_or_else(|error| panic!("{input}: {error}"));
+            assert_eq!(format_datetime(parsed.start), expected, "input: {input}");
+        }
+    }
+
+    /// Day names cover the whole day, the same way `2026-06-04` does, so they
+    /// work as filter bounds rather than landing on one instant inside the day.
+    #[test]
+    fn relative_day_names_cover_the_whole_day() {
+        let now = parse_date_range("2026-06-04T12:34:56Z").unwrap().start;
+
+        let yesterday = parse_date_range_with("yesterday", DateContext::with_now(now)).unwrap();
+        assert_eq!(format_datetime(yesterday.start), "2026-06-03T00:00:00Z");
+        assert_eq!(format_datetime(yesterday.end), "2026-06-03T23:59:59Z");
+
+        let today = parse_date_range_with("today", DateContext::with_now(now)).unwrap();
+        assert_eq!(format_datetime(today.start), "2026-06-04T00:00:00Z");
+        assert_eq!(format_datetime(today.end), "2026-06-04T23:59:59Z");
+    }
+
+    #[test]
+    fn relative_text_that_names_no_span_is_still_rejected() {
+        let now = parse_date_range("2026-06-04T12:34:56Z").unwrap().start;
+
+        for input in [
+            "ago",
+            "in the past",
+            "some time ago",
+            "last banana",
+            "3 fortnights ago",
+        ] {
+            assert!(
+                parse_date_range_with(input, DateContext::with_now(now)).is_err(),
+                "should not have parsed: {input}"
+            );
+        }
+    }
+
+    /// `IST` is +05:30 in India, +01:00 in Ireland, and +03:00 in Israel during
+    /// daylight time. Without a country code the India reading applies, because
+    /// that is the one feeds use most.
+    #[test]
+    fn ambiguous_timezone_names_follow_the_publishing_country() {
+        let cases = [
+            ("https://example.in/feed.xml", "2026-06-04T07:04:56Z"),
+            ("https://example.ie/feed.xml", "2026-06-04T11:34:56Z"),
+            ("https://example.il/feed.xml", "2026-06-04T09:34:56Z"),
+            ("https://example.com/feed.xml", "2026-06-04T07:04:56Z"),
+        ];
+
+        for (source_url, expected) in cases {
+            let feed = parse_feed_document(
+                &rss_with_pub_date("Thu, 04 Jun 2026 12:34:56 IST"),
+                source_url,
+            )
+            .unwrap();
+
+            assert_eq!(
+                feed.items[0].release_date.as_deref(),
+                Some(expected),
+                "source: {source_url}"
+            );
+        }
+    }
+
+    /// RSS has no update element, so feeds borrow `atom:updated`. feed-rs drops
+    /// it, so the borrowed date has to be read back off the document.
+    #[test]
+    fn rss_items_keep_a_borrowed_atom_update_date() {
+        let feed = parse_feed_document(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+              <channel>
+                <title>Updated</title>
+                <link>https://example.com</link>
+                <description>Updates</description>
+                <item>
+                  <title>Revised</title>
+                  <guid>revised-1</guid>
+                  <pubDate>Thu, 04 Jun 2026 12:34:56 GMT</pubDate>
+                  <atom:updated>2026-06-05T08:00:00Z</atom:updated>
+                </item>
+              </channel>
+            </rss>"#,
+            "https://example.com/feed.xml",
+        )
+        .unwrap();
+
+        let item = &feed.items[0];
+        assert_eq!(item.published.as_deref(), Some("2026-06-04T12:34:56Z"));
+        assert_eq!(item.updated.as_deref(), Some("2026-06-05T08:00:00Z"));
+        assert_eq!(
+            item.release_date.as_deref(),
+            Some("2026-06-04T12:34:56Z"),
+            "publication date still wins for the release date"
+        );
+    }
+
+    /// An item carrying only a borrowed update date should still be dated.
+    #[test]
+    fn rss_items_fall_back_to_a_borrowed_update_date() {
+        let feed = parse_feed_document(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0" xmlns:dcterms="http://purl.org/dc/terms/">
+              <channel>
+                <title>Updated</title>
+                <link>https://example.com</link>
+                <description>Updates</description>
+                <item>
+                  <title>Only Modified</title>
+                  <guid>modified-1</guid>
+                  <dcterms:modified>2026-06-05T08:00:00Z</dcterms:modified>
+                </item>
+              </channel>
+            </rss>"#,
+            "https://example.com/feed.xml",
+        )
+        .unwrap();
+
+        assert_eq!(
+            feed.items[0].release_date.as_deref(),
+            Some("2026-06-05T08:00:00Z")
+        );
+        assert_eq!(feed.items[0].date_source.as_deref(), Some("updated"));
+    }
+
+    /// The scan that recovers those dates pairs items with document order, so it
+    /// has to leave items alone when the block does not name them.
+    #[test]
+    fn borrowed_update_dates_are_ignored_when_the_item_does_not_match() {
+        let feed = parse_feed_document(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+              <channel>
+                <title>Mismatch</title>
+                <link>https://example.com</link>
+                <description>Updates</description>
+                <item>
+                  <title>Anonymous</title>
+                  <pubDate>Thu, 04 Jun 2026 12:34:56 GMT</pubDate>
+                  <atom:updated>2026-06-05T08:00:00Z</atom:updated>
+                </item>
+              </channel>
+            </rss>"#,
+            "",
+        )
+        .unwrap();
+
+        assert_eq!(
+            feed.items[0].updated, None,
+            "an item with no id or link cannot be matched to a block"
+        );
+        assert_eq!(
+            feed.items[0].release_date.as_deref(),
+            Some("2026-06-04T12:34:56Z"),
+            "the publication date is still read straight off the item"
+        );
+    }
+
+    /// RSS 2.0 has no update element, so feed-rs fills `updated` from `pubDate`.
+    /// Reporting that copy would make a never-revised item look revised and let
+    /// `date_field: "updated"` filter on the publication date without saying so.
+    #[test]
+    fn rss_items_without_an_update_element_report_no_update_date() {
+        let feed = parse_feed_document(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Plain</title>
+                <link>https://example.com</link>
+                <description>Updates</description>
+                <item>
+                  <title>Never Revised</title>
+                  <guid>plain-1</guid>
+                  <pubDate>Thu, 04 Jun 2026 12:34:56 GMT</pubDate>
+                </item>
+              </channel>
+            </rss>"#,
+            "https://example.com/feed.xml",
+        )
+        .unwrap();
+
+        let item = &feed.items[0];
+        assert_eq!(item.published.as_deref(), Some("2026-06-04T12:34:56Z"));
+        assert_eq!(item.updated, None);
+        assert_eq!(item.release_date.as_deref(), Some("2026-06-04T12:34:56Z"));
+        assert_eq!(item.date_source.as_deref(), Some("published"));
+        assert!(
+            feed.warnings.is_empty(),
+            "a dated item is not undated: {:?}",
+            feed.warnings
+        );
+    }
+
+    /// `dcterms:lastModified` is how Welt and other German outlets spell the
+    /// update time that RSS 2.0 has no element for.
+    #[test]
+    fn rss_items_keep_a_borrowed_dcterms_last_modified_date() {
+        let feed = parse_feed_document(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0" xmlns:dcterms="http://purl.org/dc/terms/">
+              <channel>
+                <title>Updated</title>
+                <link>https://example.com</link>
+                <description>Updates</description>
+                <item>
+                  <title>Revised</title>
+                  <guid isPermaLink="false">revised-1</guid>
+                  <pubDate>Thu, 04 Jun 2026 12:34:56 GMT</pubDate>
+                  <dcterms:lastModified>2026-06-05T08:00:00.748Z</dcterms:lastModified>
+                </item>
+              </channel>
+            </rss>"#,
+            "https://www.welt.de/feeds/topnews.rss",
+        )
+        .unwrap();
+
+        let item = &feed.items[0];
+        assert_eq!(item.published.as_deref(), Some("2026-06-04T12:34:56Z"));
+        assert_eq!(item.updated.as_deref(), Some("2026-06-05T08:00:00Z"));
+        assert_eq!(
+            item.release_date.as_deref(),
+            Some("2026-06-04T12:34:56Z"),
+            "publication date still wins for the release date"
+        );
+    }
+
+    /// An Atom feed whose only `<link>` is `rel="self"` describes where the feed
+    /// lives, not where the publication does. `source_url` already records that.
+    #[test]
+    fn a_self_link_is_not_reported_as_the_feed_link() {
+        let feed = parse_feed_document(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Self Only</title>
+              <id>urn:example:self-only</id>
+              <link rel="self" href="https://example.com/feed.atom"/>
+              <entry>
+                <title>Entry</title>
+                <id>urn:example:entry-1</id>
+                <updated>2026-06-04T12:34:56Z</updated>
+                <link rel="enclosure" href="https://example.com/audio.mp3"/>
+              </entry>
+            </feed>"#,
+            "https://example.com/feed.atom",
+        )
+        .unwrap();
+
+        assert_eq!(feed.feed.link, None);
+        assert_eq!(
+            feed.feed.source_url.as_deref(),
+            Some("https://example.com/feed.atom")
+        );
+        assert_eq!(
+            feed.items[0].link, None,
+            "an enclosure is not the item's own page"
+        );
+    }
+
     #[test]
     fn date_range_expands_day_month_and_year_inputs() {
         let day = parse_date_range("2026-06-04").unwrap();
@@ -548,6 +834,31 @@ mod tests {
         .unwrap();
 
         assert_eq!(filtered.len(), 2);
+    }
+
+    /// A scheduled workflow wants "since the last run" more often than a literal
+    /// date, so the bounds accept the same relative text feed dates can use.
+    #[test]
+    fn filter_feed_items_by_date_accepts_relative_bounds() {
+        let recent = format_datetime(Utc::now() - chrono::Duration::hours(2));
+        let stale = format_datetime(Utc::now() - chrono::Duration::days(30));
+
+        let filtered = filter_feed_items_by_date(
+            vec![
+                test_item("1", "Recent", "https://example.com/1", &recent),
+                test_item("2", "Stale", "https://example.com/2", &stale),
+            ],
+            FeedItemDateFilter {
+                released_from: "7 days ago",
+                released_to: "",
+                date_field: "release_date",
+                include_undated: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Recent");
     }
 
     #[test]
@@ -669,6 +980,24 @@ mod tests {
         assert!(props.get("categories").is_some());
         assert!(props.get("release_date").is_some());
         assert!(props.get("release_timestamp").is_some());
+    }
+
+    fn rss_with_pub_date(published: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Regional</title>
+                <link>https://example.com</link>
+                <description>Updates</description>
+                <item>
+                  <title>Regional Item</title>
+                  <guid>regional-1</guid>
+                  <pubDate>{published}</pubDate>
+                </item>
+              </channel>
+            </rss>"#
+        )
     }
 
     fn test_item(id: &str, title: &str, link: &str, published: &str) -> FeedItem {

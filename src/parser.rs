@@ -1,7 +1,7 @@
-use crate::dates::{format_datetime, parse_feed_timestamp};
+use crate::dates::{format_datetime, parse_feed_timestamp, DateContext};
 use crate::discovery::{is_fetchable_http_url, normalize_feed_url};
 use crate::types::{FeedItem, FeedMetadata, ParsedFeed};
-use feed_rs::model::{Entry, Feed as ParsedRsFeed, Link, Text};
+use feed_rs::model::{Entry, Feed as ParsedRsFeed, FeedType, Link, Text};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -21,10 +21,13 @@ pub(crate) fn parse_feed_document(feed_body: &str, source_url: &str) -> Result<P
     let base_uri = parser_base_uri(source_url);
     let unreadable_dates = Rc::new(RefCell::new(Vec::new()));
     let recorder = Rc::clone(&unreadable_dates);
+    // Captured so ambiguous timezone abbreviations can be read the way the
+    // publishing country means them.
+    let feed_region = source_url.to_string();
     let parser = feed_rs::parser::Builder::new()
         .base_uri(base_uri.as_deref())
         .timestamp_parser(move |text: &str| {
-            let parsed = parse_feed_timestamp(text);
+            let parsed = parse_feed_timestamp(text, DateContext::for_feed(&feed_region));
             if parsed.is_none() {
                 record_unreadable_date(&recorder, text);
             }
@@ -34,11 +37,142 @@ pub(crate) fn parse_feed_document(feed_body: &str, source_url: &str) -> Result<P
     let feed = parser
         .parse(feed_body.as_bytes())
         .map_err(|error| format!("Feed parse failed: {error}"))?;
-    Ok(normalize_parsed_feed(
-        feed,
-        source_url,
-        unreadable_dates.take(),
-    ))
+    let copies_published_into_updated = matches!(feed.feed_type, FeedType::RSS2);
+    let mut parsed = normalize_parsed_feed(feed, source_url, unreadable_dates.take());
+    if copies_published_into_updated {
+        drop_copied_update_dates(&mut parsed.items);
+    }
+    apply_rss_update_dates(
+        &mut parsed.items,
+        feed_body,
+        DateContext::for_feed(source_url),
+    );
+    parsed.warnings.extend(undated_warnings(&parsed.items));
+    Ok(parsed)
+}
+
+/// Discard the publication date that feed-rs copies into `updated`.
+///
+/// RSS 2.0 has no update element, so feed-rs fills `updated` from `pubDate` for
+/// every entry that has one. That makes a never-revised item indistinguishable
+/// from a revised one and leaves `date_field: "updated"` silently filtering on
+/// the publication date instead. The copy is the only thing RSS 2.0 can put
+/// there, so dropping it costs nothing; [`apply_rss_update_dates`] puts back the
+/// genuine value for the feeds that carry one.
+fn drop_copied_update_dates(items: &mut [FeedItem]) {
+    for item in items {
+        if item.updated == item.published {
+            item.updated = None;
+        }
+    }
+}
+
+/// Local names an RSS item uses for its update time, most specific first.
+///
+/// Neither RSS 2.0 nor RSS 1.0 has an update element, so feeds that want one
+/// borrow from another vocabulary: `atom:updated`, `dcterms:modified`, or
+/// `dcterms:lastModified`. feed-rs recognizes none of them.
+const RSS_UPDATE_ELEMENTS: &[&str] = &["updated", "lastModified", "modified"];
+
+/// Recover item update times that feed-rs' RSS parsers drop.
+///
+/// Atom and JSON feeds are unaffected: they carry no `<item>` elements, so the
+/// scan below finds nothing to apply.
+fn apply_rss_update_dates(items: &mut [FeedItem], feed_body: &str, context: DateContext<'_>) {
+    for (item, block) in items.iter_mut().zip(rss_item_blocks(feed_body)) {
+        // Items and blocks are paired by document order. A feed-rs item that was
+        // skipped would shift that pairing, so each block has to name the item
+        // it is being applied to before its date is trusted.
+        let identifies_item = [item.id.as_deref(), item.link.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|value| block.contains(value));
+        if !identifies_item {
+            continue;
+        }
+
+        let Some(updated) = RSS_UPDATE_ELEMENTS
+            .iter()
+            .find_map(|name| namespaced_element_text(block, name))
+            .and_then(|text| parse_feed_timestamp(&unwrap_cdata(text), context))
+        else {
+            continue;
+        };
+
+        item.updated = Some(format_datetime(updated));
+        if item.release_timestamp.is_none() {
+            item.release_date = item.updated.clone();
+            item.release_timestamp = Some(updated.timestamp());
+            item.date_source = Some("updated".to_string());
+        }
+    }
+}
+
+/// The inner text of each `<item>` element, in document order.
+fn rss_item_blocks(feed_body: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = feed_body;
+
+    while let Some(start) = rest.find("<item") {
+        let after = &rest[start + "<item".len()..];
+        // Guard against elements that merely start with "item", such as
+        // <itemContent> or <items>.
+        if !after.starts_with(['>', ' ', '\t', '\n', '\r', '/']) {
+            rest = after;
+            continue;
+        }
+
+        let Some((_, body)) = after.split_once('>') else {
+            break;
+        };
+        let Some(end) = body.find("</item>") else {
+            break;
+        };
+
+        blocks.push(&body[..end]);
+        rest = &body[end..];
+    }
+
+    blocks
+}
+
+/// Text of the first namespace-prefixed element with this local name.
+///
+/// The prefix is required: a bare `<updated>` is not part of any RSS element
+/// set, and the Atom one is feed-rs' job.
+fn namespaced_element_text<'a>(block: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = block;
+
+    while let Some(open) = rest.find('<') {
+        let tag_start = &rest[open + 1..];
+        let tag_end = tag_start.find('>')?;
+        let tag = &tag_start[..tag_end];
+        let qualified_name = tag
+            .split([' ', '\t', '\n', '\r', '/'])
+            .next()
+            .unwrap_or(tag);
+
+        if let Some((_, local)) = qualified_name.rsplit_once(':') {
+            if local.eq_ignore_ascii_case(name) && !tag.ends_with('/') {
+                let content = &tag_start[tag_end + 1..];
+                return content.find("</").map(|close| content[..close].trim());
+            }
+        }
+
+        rest = &tag_start[tag_end..];
+    }
+
+    None
+}
+
+fn unwrap_cdata(value: &str) -> String {
+    value
+        .trim()
+        .strip_prefix("<![CDATA[")
+        .and_then(|rest| rest.strip_suffix("]]>"))
+        .unwrap_or(value)
+        .trim()
+        .to_string()
 }
 
 fn record_unreadable_date(recorder: &Rc<RefCell<Vec<String>>>, text: &str) {
@@ -63,22 +197,14 @@ fn normalize_parsed_feed(
     source_url: &str,
     unreadable_dates: Vec<String>,
 ) -> ParsedFeed {
-    let mut items = Vec::with_capacity(feed.entries.len());
-    let mut undated = Vec::new();
+    let items: Vec<FeedItem> = feed.entries.iter().map(normalize_entry).collect();
 
-    for entry in &feed.entries {
-        let item = normalize_entry(entry);
-        if item.release_timestamp.is_none() {
-            undated.push(item.title.clone());
-        }
-        items.push(item);
-    }
-
-    let mut warnings: Vec<String> = unreadable_dates
+    // Undated items are reported by the caller instead of here: the RSS update
+    // scan still has to run, and it can date items this pass would call undated.
+    let warnings: Vec<String> = unreadable_dates
         .iter()
         .map(|value| format!("Feed date '{value}' is not in a recognized date format"))
         .collect();
-    warnings.extend(undated_warnings(&undated, items.len()));
 
     let feed_type = format!("{:?}", feed.feed_type);
     let feed_link = preferred_link(&feed.links).map(ToOwned::to_owned);
@@ -105,7 +231,12 @@ fn normalize_parsed_feed(
 
 /// Name the first few undated items, then let a count cover the rest so a feed
 /// whose dates all fail does not bury the reason under one warning per item.
-fn undated_warnings(undated: &[String], total: usize) -> Vec<String> {
+fn undated_warnings(items: &[FeedItem]) -> Vec<String> {
+    let undated: Vec<&str> = items
+        .iter()
+        .filter(|item| item.release_timestamp.is_none())
+        .map(|item| item.title.as_str())
+        .collect();
     if undated.is_empty() {
         return Vec::new();
     }
@@ -118,8 +249,9 @@ fn undated_warnings(undated: &[String], total: usize) -> Vec<String> {
 
     if undated.len() > warnings.len() {
         warnings.push(format!(
-            "{} of {total} item(s) have no parseable published or updated date",
-            undated.len()
+            "{} of {} item(s) have no parseable published or updated date",
+            undated.len(),
+            items.len()
         ));
     }
 
@@ -185,7 +317,36 @@ fn optional_trimmed(value: &str) -> Option<String> {
     }
 }
 
+/// Link relations that point at something other than the document itself, and so
+/// must never stand in for it. `self` is the trap worth naming: an Atom feed
+/// whose only `<link>` is `rel="self"` would otherwise report the feed URL as the
+/// publication's home page, which `source_url` already records.
+const NON_DOCUMENT_LINK_RELS: &[&str] = &[
+    "self",
+    "hub",
+    "replies",
+    "enclosure",
+    "edit",
+    "edit-media",
+    "license",
+    "payment",
+    "search",
+    "first",
+    "last",
+    "next",
+    "previous",
+    "prev",
+];
+
 fn preferred_link(links: &[Link]) -> Option<&str> {
+    let is_document = |link: &&Link| match link.rel.as_deref() {
+        // A link without a relation defaults to `alternate` in both Atom and RSS.
+        None => true,
+        Some(rel) => !NON_DOCUMENT_LINK_RELS
+            .iter()
+            .any(|excluded| rel.eq_ignore_ascii_case(excluded)),
+    };
+
     links
         .iter()
         .find(|link| {
@@ -194,7 +355,7 @@ fn preferred_link(links: &[Link]) -> Option<&str> {
                 .map(|rel| rel.eq_ignore_ascii_case("alternate"))
                 .unwrap_or(true)
         })
-        .or_else(|| links.first())
+        .or_else(|| links.iter().find(is_document))
         .map(|link| link.href.as_str())
         .filter(|href| !href.trim().is_empty())
 }
