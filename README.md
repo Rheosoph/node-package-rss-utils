@@ -54,15 +54,24 @@ contain relative media, enclosure, or content links.
 links are resolved when `base_url` is provided; unresolved relative links are
 ignored so downstream HTTP nodes do not receive invalid request URLs.
 
-## Release-Date Filtering
+## Date Handling
 
-`Filter Feed Items by Date` uses Flow-Like `Date` pins for inclusive
-`released_from` and `released_to` bounds. Programmatic callers may still pass
-strings or wrapped Flow-Like date objects. The parser supports RFC3339,
-RFC2822, HTTP-date, Unix seconds/milliseconds/microseconds/nanoseconds,
-`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, named dates such as `June 4, 2026`, and
-common timezone abbreviations. Date-only values expand to the whole day, month,
-or year.
+`dates.rs` holds one tolerant parser, used both for the `released_from` and
+`released_to` bounds and - registered as feed-rs' timestamp parser - for every
+date inside a feed document. It supports RFC3339, RFC2822, HTTP-date, Unix
+seconds/milliseconds/microseconds/nanoseconds, `YYYY`, `YYYY-MM`, `YYYY-MM-DD`,
+`YYYYMMDD`, and named dates such as `June 4, 2026`.
+
+Feeds regularly stray from those specifications, so the parser also reads
+timezone names beyond the short RFC 2822 list (`CEST`, `MESZ`, `IST`, `AEST`,
+and friends), `GMT+2` style offsets, localized weekday and month names, single
+digit hours, the `24:00` spelling of midnight, and dates carrying no timezone at
+all, which are read as UTC. A date that still cannot be read is reported through
+the `Parse Feed` warnings so the offending text is visible.
+
+Date-only values expand to the whole day, month, or year. `Filter Feed Items by
+Date` uses Flow-Like `Date` pins for its bounds; programmatic callers may still
+pass strings or wrapped Flow-Like date objects.
 
 ## Validation Corpus
 

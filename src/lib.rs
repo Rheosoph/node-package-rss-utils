@@ -130,6 +130,151 @@ mod tests {
         );
     }
 
+    /// bild.de and other European publishers stamp `pubDate` with `CEST`, which
+    /// is not one of the timezone names RFC 2822 allows, so chrono - and with it
+    /// feed-rs' default timestamp parser - drops the date and leaves every item
+    /// undated.
+    #[test]
+    fn parse_rss_feed_document_reads_non_standard_timezone_abbreviations() {
+        let feed = parse_feed_document(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>BILD - Regional - Hamburg</title>
+                <link>https://www.bild.de/feed/regional-hamburg.xml</link>
+                <description />
+                <lastBuildDate>Thu, 04 Jun 2026 14:34:56 CEST</lastBuildDate>
+                <item>
+                  <title>HSV-Fans sollen Bornauw wieder gefaehrlich machen</title>
+                  <link>https://www.bild.de/sport/1</link>
+                  <guid isPermaLink="false">bild-1</guid>
+                  <pubDate>Thu, 04 Jun 2026 14:34:56 CEST</pubDate>
+                </item>
+              </channel>
+            </rss>"#,
+            "https://www.bild.de/rss-feeds/rss-16725492,feed=hamburg.bild.html",
+        )
+        .unwrap();
+
+        let item = &feed.items[0];
+        assert_eq!(item.published.as_deref(), Some("2026-06-04T12:34:56Z"));
+        assert_eq!(item.release_date.as_deref(), Some("2026-06-04T12:34:56Z"));
+        assert_eq!(item.release_timestamp, Some(1_780_576_496));
+        assert_eq!(item.date_source.as_deref(), Some("published"));
+        assert_eq!(
+            feed.feed.updated.as_deref(),
+            Some("2026-06-04T12:34:56Z"),
+            "channel dates go through the same parser"
+        );
+        assert!(feed.warnings.is_empty(), "warnings: {:?}", feed.warnings);
+    }
+
+    #[test]
+    fn parse_rss_feed_document_reads_dates_without_a_timezone() {
+        let feed = parse_feed_document(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>No Zone</title>
+                <link>https://example.com</link>
+                <description>Updates</description>
+                <item>
+                  <title>Undated Zone</title>
+                  <guid>zone-1</guid>
+                  <pubDate>Thu, 04 Jun 2026 12:34:56</pubDate>
+                </item>
+              </channel>
+            </rss>"#,
+            "https://example.com/feed.xml",
+        )
+        .unwrap();
+
+        assert_eq!(
+            feed.items[0].release_date.as_deref(),
+            Some("2026-06-04T12:34:56Z")
+        );
+    }
+
+    /// A feed whose dates stay unreadable should say which text failed, instead
+    /// of only reporting that items came out undated.
+    #[test]
+    fn parse_feed_document_reports_unreadable_date_text() {
+        let feed = parse_feed_document(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Broken Dates</title>
+                <link>https://example.com</link>
+                <description>Updates</description>
+                <item>
+                  <title>First</title>
+                  <guid>broken-1</guid>
+                  <pubDate>letzte Woche</pubDate>
+                </item>
+                <item>
+                  <title>Second</title>
+                  <guid>broken-2</guid>
+                  <pubDate>letzte Woche</pubDate>
+                </item>
+              </channel>
+            </rss>"#,
+            "https://example.com/feed.xml",
+        )
+        .unwrap();
+
+        assert!(feed.items.iter().all(|item| item.release_date.is_none()));
+        assert_eq!(
+            feed.warnings[0], "Feed date 'letzte Woche' is not in a recognized date format",
+            "the repeated text is reported once, not once per item"
+        );
+        assert!(feed
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Item 'First' has no parseable")));
+    }
+
+    /// End to end cover for the reported bug: items from a `CEST` feed used to
+    /// carry no date, so every release-date window filtered them all away.
+    #[test]
+    fn filter_feed_items_by_date_keeps_items_from_a_cest_feed() {
+        let feed = parse_feed_document(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Regional</title>
+                <link>https://www.bild.de/feed/regional-hamburg.xml</link>
+                <description />
+                <item>
+                  <title>Today</title>
+                  <guid>cest-1</guid>
+                  <pubDate>Thu, 04 Jun 2026 14:34:56 CEST</pubDate>
+                </item>
+                <item>
+                  <title>Yesterday</title>
+                  <guid>cest-2</guid>
+                  <pubDate>Wed, 03 Jun 2026 14:34:56 CEST</pubDate>
+                </item>
+              </channel>
+            </rss>"#,
+            "https://www.bild.de/feed/regional-hamburg.xml",
+        )
+        .unwrap();
+
+        let filtered = filter_feed_items_by_date(
+            feed.items,
+            FeedItemDateFilter {
+                released_from: "2026-06-04",
+                released_to: "2026-06-04",
+                date_field: "release_date",
+                include_undated: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Today");
+    }
+
     #[test]
     fn parse_feed_uses_source_url_as_base_uri_for_relative_feed_urls() {
         let feed = parse_feed_document(
@@ -265,6 +410,32 @@ mod tests {
             ("1780576496000", "2026-06-04T12:34:56Z"),
             ("June 4, 2026", "2026-06-04T00:00:00Z"),
             ("Sun, 31 Dec 1899 23:59:59 GMT", "1899-12-31T23:59:59Z"),
+            // Timezone abbreviations outside the short RFC 2822 list.
+            ("Thu, 04 Jun 2026 14:34:56 CEST", "2026-06-04T12:34:56Z"),
+            ("Thu, 04 Jun 2026 13:34:56 CET", "2026-06-04T12:34:56Z"),
+            ("Thu, 04 Jun 2026 14:34:56 MESZ", "2026-06-04T12:34:56Z"),
+            ("Thu, 04 Jun 2026 18:04:56 IST", "2026-06-04T12:34:56Z"),
+            ("Thu, 04 Jun 2026 22:34:56 AEST", "2026-06-04T12:34:56Z"),
+            ("Thu, 04 Jun 2026 12:34:56 GMT+0000", "2026-06-04T12:34:56Z"),
+            ("Thu, 04 Jun 2026 14:34:56 UTC+2", "2026-06-04T12:34:56Z"),
+            (
+                "Thu, 04 Jun 2026 12:34:56 +0000 (UTC)",
+                "2026-06-04T12:34:56Z",
+            ),
+            // Dates with no timezone at all are read as UTC.
+            ("Thu, 04 Jun 2026 12:34:56", "2026-06-04T12:34:56Z"),
+            ("2026-06-04T12:34:56", "2026-06-04T12:34:56Z"),
+            ("2026-06-04 12:34", "2026-06-04T12:34:00Z"),
+            // Localized weekday and month spellings.
+            ("Do, 04 Juni 2026 14:34:56 MESZ", "2026-06-04T12:34:56Z"),
+            ("jeu, 04 juin 2026 12:34:56 GMT", "2026-06-04T12:34:56Z"),
+            ("04 giugno 2026 12:34:56 +0000", "2026-06-04T12:34:56Z"),
+            // Shapes chrono rejects without cleanup.
+            ("2026-06-04T14:34:56+0200", "2026-06-04T12:34:56Z"),
+            ("Thu, 04 Jun 2026 5:04:56 EST", "2026-06-04T10:04:56Z"),
+            ("Thu, 05 Jun 2026 24:34:56 +0000", "2026-06-05T00:34:56Z"),
+            ("20260604", "2026-06-04T00:00:00Z"),
+            ("04.06.2026", "2026-06-04T00:00:00Z"),
         ];
 
         for (input, expected) in cases {

@@ -97,6 +97,11 @@ timestamps, `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, and named dates such as
 `June 4, 2026`. Date-only values expand to the whole day, month, or year, so a
 filter like `2026-06-04` includes all matching items on that calendar day.
 
+The same tolerant reader is used for the dates inside the feed itself, so items
+from publishers that stamp `pubDate` with a timezone name such as `CEST`, or
+with no timezone at all, still carry a release date and stay inside date
+windows.
+
 You can choose which item date to compare:
 
 - `release_date`: the package's normalized best release date.
@@ -176,7 +181,9 @@ coverage without depending on live third-party services.
 - Date filtering is inclusive, which is usually what scheduled feed workflows
   need.
 - Parser warnings are exposed so flows can inspect malformed or unusual feeds
-  without losing successfully parsed items.
+  without losing successfully parsed items. A date the parser cannot read is
+  reported with the offending text, so an unusual feed date format is visible
+  rather than showing up only as items with an empty release date.
 
 ## License
 

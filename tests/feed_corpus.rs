@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use flow_like_wasm_sdk::{inventory, Context, ExecutionInput, ExecutionResult, WasmNodeEntry};
 use node_package_rss_utils as _;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 const CORPUS: &str = include_str!("feed_corpus.csv");
 
@@ -62,29 +62,6 @@ fn feed_corpus_smoke_tests_every_node_offline() {
             "Normalize Feed URL should strip fragments: {normalized_url}"
         );
 
-        let request = run_node(
-            &nodes,
-            "build_feed_request",
-            json!({
-                "url": url,
-                "user_agent": "RSSCorpusTest/1.0",
-                "etag": "\"test-etag\"",
-                "last_modified": "Thu, 04 Jun 2026 12:34:56 GMT",
-                "timeout_seconds": 45
-            }),
-        );
-        let request = output_object(&request, "request");
-        assert_eq!(request.get("method").and_then(Value::as_str), Some("GET"));
-        assert_eq!(request.get("url").and_then(Value::as_str), Some(url));
-        assert_eq!(
-            request.get("timeout_seconds").and_then(Value::as_u64),
-            Some(45)
-        );
-        assert_header(&request, "Accept");
-        assert_header(&request, "User-Agent");
-        assert_header(&request, "If-None-Match");
-        assert_header(&request, "If-Modified-Since");
-
         let html = format!(
             r#"<html><head><link rel="alternate" type="application/rss+xml" href="{}"></head></html>"#,
             html_escape(url)
@@ -115,6 +92,12 @@ fn feed_corpus_smoke_tests_every_node_offline() {
         let parsed_items = output_array(&parsed, "items");
         assert_eq!(parsed_items.len(), 1, "Parse Feed item count for {url}");
         let item = parsed_items[0].clone();
+        assert_eq!(
+            item.get("release_date").and_then(Value::as_str),
+            Some("2026-06-04T12:34:56Z"),
+            "Parse Feed release date for {url} from pubDate '{}'",
+            CORPUS_PUBLISHED_SPELLINGS[index % CORPUS_PUBLISHED_SPELLINGS.len()]
+        );
 
         let searched = run_node(
             &nodes,
@@ -279,7 +262,6 @@ fn node_registry() -> HashMap<String, &'static WasmNodeEntry> {
 
     for expected in [
         "normalize_feed_url",
-        "build_feed_request",
         "parse_feed",
         "extract_feed_links",
         "search_feed_items",
@@ -351,32 +333,6 @@ fn output_array(result: &ExecutionResult, name: &str) -> Vec<Value> {
         .clone()
 }
 
-fn output_object(result: &ExecutionResult, name: &str) -> Map<String, Value> {
-    result
-        .outputs
-        .get(name)
-        .and_then(Value::as_object)
-        .unwrap_or_else(|| panic!("missing object output: {name}"))
-        .clone()
-}
-
-fn assert_header(request: &Map<String, Value>, name: &str) {
-    let headers = request
-        .get("headers")
-        .and_then(Value::as_array)
-        .expect("request headers must be an array");
-    assert!(
-        headers.iter().any(|header| {
-            header
-                .get("name")
-                .and_then(Value::as_str)
-                .map(|candidate| candidate.eq_ignore_ascii_case(name))
-                .unwrap_or(false)
-        }),
-        "missing request header: {name}"
-    );
-}
-
 fn rss_fixture(category: &str, url: &str, index: usize) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -389,7 +345,7 @@ fn rss_fixture(category: &str, url: &str, index: usize) -> String {
       <title>{category} corpus item {index}</title>
       <link>{url}</link>
       <guid>{url}</guid>
-      <pubDate>Thu, 04 Jun 2026 12:34:56 GMT</pubDate>
+      <pubDate>{published}</pubDate>
       <category>{category}</category>
       <description>Offline corpus item for {category}</description>
     </item>
@@ -397,9 +353,33 @@ fn rss_fixture(category: &str, url: &str, index: usize) -> String {
 </rss>"#,
         category = xml_escape(category),
         url = xml_escape(url),
-        index = index
+        index = index,
+        published = CORPUS_PUBLISHED_SPELLINGS[index % CORPUS_PUBLISHED_SPELLINGS.len()]
     )
 }
+
+/// Ways feeds in the wild spell one and the same instant, 2026-06-04T12:34:56Z.
+///
+/// Rotating through them means the per-row smoke test also checks that every
+/// spelling normalizes to the same release date rather than dropping out of the
+/// date filter.
+const CORPUS_PUBLISHED_SPELLINGS: &[&str] = &[
+    "Thu, 04 Jun 2026 12:34:56 GMT",
+    "Thu, 04 Jun 2026 14:34:56 CEST",
+    "Thu, 04 Jun 2026 12:34:56 +0000",
+    "Thu, 04 Jun 2026 12:34:56 -0000",
+    "2026-06-04T12:34:56Z",
+    "2026-06-04T14:34:56+02:00",
+    "2026-06-04T14:34:56+0200",
+    "Thu, 04 Jun 2026 12:34:56",
+    "Thu, 04 Jun 2026 08:34:56 EDT",
+    "Thu, 04 Jun 2026 12:34:56 UT",
+    "Do, 04 Juni 2026 14:34:56 MESZ",
+    "04 Jun 2026 12:34:56 GMT",
+    "Thu, 4 Jun 2026 12:34:56 GMT",
+    "Thu, 04 Jun 2026 12:34:56 +0000 (UTC)",
+    "2026-06-04 12:34:56 UTC",
+];
 
 fn xml_escape(value: &str) -> String {
     value
