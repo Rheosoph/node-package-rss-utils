@@ -11,7 +11,7 @@ license = "MIT OR Apache-2.0"
 manifest_version = 1
 name = "RSS Utils"
 repository = "https://github.com/Rheosoph/node-package-rss-utils"
-version = "0.1.0"
+version = "0.1.8"
 
 [[authors]]
 name = "Felix Schultz"
@@ -81,6 +81,13 @@ name = "Feed Item to Markdown"
 
 # Resource limits for the package sandbox (memory & timeout).
 # Permissions are declared per-node in Rust code via `node.add_permission(NodePermission::*)`.
+#
+# Parse Feed's peak memory is about 5x the feed body for full-text feeds and up
+# to ~13x for feeds of many short items, mostly the serde_json::Value trees of
+# its two item outputs (`items`, and again inside `parsed_feed`). "heavy"
+# (128 MB) fits full-text feeds up to about 20 MB and short-item feeds up to
+# about 9 MB; past that the node traps with a WASM memory allocation failure.
+# src/component.rs explains the export glue that keeps the rest of it down.
 [permissions]
-memory = "standard"
+memory = "heavy"
 timeout = "standard"

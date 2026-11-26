@@ -4,8 +4,7 @@
 //! release-date handling, filtering, discovery, and formatting logic lives in
 //! focused support modules so the node wrappers stay small.
 
-use flow_like_wasm_sdk::*;
-
+mod component;
 mod dates;
 mod discovery;
 mod feed_item_pins;
@@ -15,12 +14,10 @@ mod nodes;
 mod parser;
 mod types;
 
-wasm_main!();
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use chrono::Utc;
+    use flow_like_wasm_sdk::*;
 
     use crate::dates::{
         format_datetime, input_date_value_to_string, parse_date_range, parse_date_range_with,

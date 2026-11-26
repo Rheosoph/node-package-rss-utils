@@ -187,6 +187,10 @@ coverage without depending on live third-party services.
   without losing successfully parsed items. A date the parser cannot read is
   reported with the offending text, so an unusual feed date format is visible
   rather than showing up only as items with an empty release date.
+- Very large feeds are bounded by the package memory limit (128 MB). Full-text
+  feeds parse comfortably up to about 20 MB of feed body, and feeds made of many
+  short items up to about 9 MB; past that, `Parse Feed` stops with a WASM
+  memory allocation error.
 
 ## License
 

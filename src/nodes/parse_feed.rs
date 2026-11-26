@@ -68,61 +68,88 @@ impl WasmNode for ParseFeedNode {
     }
 
     fn run(&self, mut ctx: Context) -> ExecutionResult {
-        let feed_body = ctx.get_string("feed_body").unwrap_or_default();
-        let source_url = ctx.get_string("source_url").unwrap_or_default();
-        let body_bytes = feed_body.len();
-
-        ctx.info(&format!(
-            "Parse Feed input: body_bytes={body_bytes}, source_url='{}'",
-            log_value(&source_url)
-        ));
-
-        if source_url.trim().is_empty() {
-            ctx.warn("Parse Feed source_url is empty; relative feed links cannot be resolved with request context");
-        }
-
-        if feed_body.trim().is_empty() {
-            ctx.error("Parse Feed failed: feed_body is empty or whitespace only");
-        } else {
-            ctx.debug(&format!(
-                "Parse Feed body preview: '{}'",
-                log_value(first_non_empty_line(&feed_body))
-            ));
-        }
-
-        let parsed_feed = match parse_feed_document(&feed_body, &source_url) {
+        let mut parsed_feed = match parse_input(&ctx) {
             Ok(feed) => feed,
-            Err(error) => {
-                ctx.error(&format!(
-                    "Parse Feed failed: source_url='{}', body_bytes={body_bytes}, first_non_empty_line='{}', error='{error}'",
-                    log_value(&source_url),
-                    log_value(first_non_empty_line(&feed_body))
-                ));
-                return ctx.fail(error);
-            }
+            Err(error) => return ctx.fail(error),
         };
-
-        if !parsed_feed.warnings.is_empty() {
-            ctx.warn(&format!(
-                "Parse Feed completed with {} warning(s); first='{}'",
-                parsed_feed.warnings.len(),
-                log_value(&parsed_feed.warnings[0])
-            ));
-        }
-        ctx.info(&format!(
-            "Parse Feed succeeded: feed_type='{}', item_count={}, warnings={}",
-            parsed_feed.feed.feed_type,
-            parsed_feed.items.len(),
-            parsed_feed.warnings.len()
-        ));
 
         ctx.set_output("item_count", parsed_feed.items.len() as i64);
         ctx.set_output("feed_type", parsed_feed.feed.feed_type.clone());
         ctx.set_output_json("warnings", &parsed_feed.warnings);
-        ctx.set_output_json("items", &parsed_feed.items);
-        ctx.set_output_json("parsed_feed", &parsed_feed);
+
+        // The item structs are freed as soon as their JSON tree exists, and
+        // `parsed_feed` reuses that tree instead of serializing the structs a
+        // second time, so the structs and both trees are never alive together.
+        let items = std::mem::take(&mut parsed_feed.items);
+        let Ok(items_value) = serde_json::to_value(&items) else {
+            return ctx.finish();
+        };
+        drop(items);
+        if let Ok(mut parsed_feed_value) = serde_json::to_value(&parsed_feed) {
+            if let Some(slot) = parsed_feed_value.get_mut("items") {
+                *slot = items_value.clone();
+            }
+            ctx.set_output("parsed_feed", parsed_feed_value);
+        }
+        ctx.set_output("items", items_value);
         ctx.finish()
     }
+}
+
+/// Reads the inputs and parses the feed, logging as it goes.
+///
+/// The feed body is borrowed from the execution input rather than copied out
+/// with `get_string`, which would keep a second copy of the whole document in
+/// memory for the rest of the run.
+fn parse_input(ctx: &Context) -> Result<ParsedFeed, String> {
+    let feed_body = ctx
+        .get_input("feed_body")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let source_url = ctx.get_string("source_url").unwrap_or_default();
+    let body_bytes = feed_body.len();
+
+    ctx.info(&format!(
+        "Parse Feed input: body_bytes={body_bytes}, source_url='{}'",
+        log_value(&source_url)
+    ));
+
+    if source_url.trim().is_empty() {
+        ctx.warn("Parse Feed source_url is empty; relative feed links cannot be resolved with request context");
+    }
+
+    if feed_body.trim().is_empty() {
+        ctx.error("Parse Feed failed: feed_body is empty or whitespace only");
+    } else {
+        ctx.debug(&format!(
+            "Parse Feed body preview: '{}'",
+            log_value(first_non_empty_line(feed_body))
+        ));
+    }
+
+    let parsed_feed = parse_feed_document(feed_body, &source_url).inspect_err(|error| {
+        ctx.error(&format!(
+            "Parse Feed failed: source_url='{}', body_bytes={body_bytes}, first_non_empty_line='{}', error='{error}'",
+            log_value(&source_url),
+            log_value(first_non_empty_line(feed_body))
+        ));
+    })?;
+
+    if !parsed_feed.warnings.is_empty() {
+        ctx.warn(&format!(
+            "Parse Feed completed with {} warning(s); first='{}'",
+            parsed_feed.warnings.len(),
+            log_value(&parsed_feed.warnings[0])
+        ));
+    }
+    ctx.info(&format!(
+        "Parse Feed succeeded: feed_type='{}', item_count={}, warnings={}",
+        parsed_feed.feed.feed_type,
+        parsed_feed.items.len(),
+        parsed_feed.warnings.len()
+    ));
+
+    Ok(parsed_feed)
 }
 
 fn first_non_empty_line(value: &str) -> &str {
